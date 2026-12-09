@@ -10,7 +10,12 @@ quarantine event that touches the requested sub-interval.
 packed extents (byte array plus presence bitmap) on the original path; reads,
 writes, correction, matching, archiving and retirement merge the packed and
 legacy stores transparently, and a checkpoint pause lets concurrent capture
-writes land without being lost.
+writes land without being lost.  A window can additionally be protected
+(``protect=True``): its 512-position tiles keep a local, transactionally
+confirmed evidence copy, an equal-length corruption of a tile's bytes or
+presence bitmap is refused everywhere with ``PackedDamage`` while healthy
+tiles keep serving, and ``Capture.repair_samples`` restores the last
+confirmed bytes and real gaps from that evidence.
 
 Prefixes can be archived to standalone files and retired from online storage.
 ``Capture.archive_prefix`` fixes a single read-point snapshot (raw samples,
@@ -37,6 +42,9 @@ MAX_CLOCK_SEGMENTS = 64
 MATCH_LIMIT = 4096
 ARCHIVE_MAGIC = 'sample-capture-archive/v1'
 MAX_ARCHIVE_CHANNELS = 8
+# Protection granularity: a protected window is judged one 512-position tile
+# at a time and both its start and length must be tile aligned.
+PROTECT_TILE = 512
 
 
 class CaptureError(ValueError):
@@ -47,6 +55,17 @@ class SampleConflict(CaptureError):
     def __init__(self, index):
         self.index = index
         super().__init__(f'sample {index} already has a different value')
+
+
+class PackedDamage(CaptureError):
+    """A protected packed tile's bytes or presence bitmap were corrupted.
+
+    ``start`` is the beginning of the first damaged tile a request touches.
+    """
+
+    def __init__(self, start):
+        self.start = start
+        super().__init__(f'packed samples damaged at tile starting {start}')
 
 
 class ReleaseBlocked(CaptureError):
@@ -121,6 +140,26 @@ def ensure_schema(conn):
         data BLOB NOT NULL,
         present BLOB NOT NULL,
         PRIMARY KEY(channel, start)) WITHOUT ROWID''')
+    # Local recovery evidence for protected packed windows.  Every row holds
+    # the last *confirmed* bytes and presence bitmap of one 512-position tile,
+    # so an equal-length corruption of ``sample_packed`` can be detected by
+    # comparison and restored byte for byte.  Evidence is written inside the
+    # same transaction as every confirmed change of a protected tile, so it
+    # never describes an uncommitted state.  The table is created lazily so
+    # databases written by an earlier version open unchanged.
+    conn.execute('''CREATE TABLE IF NOT EXISTS sample_evidence (
+        channel TEXT NOT NULL,
+        tile INTEGER NOT NULL,
+        data BLOB NOT NULL,
+        present BLOB NOT NULL,
+        PRIMARY KEY(channel, tile)) WITHOUT ROWID''')
+    # At most one protected window per channel.  Both ``start`` and
+    # ``end - start`` are multiples of 512.  Retirement trims a surviving tail
+    # in place; the surviving online tiles keep their protection.
+    conn.execute('''CREATE TABLE IF NOT EXISTS packed_protection (
+        channel TEXT NOT NULL PRIMARY KEY,
+        start INTEGER NOT NULL,
+        end INTEGER NOT NULL) WITHOUT ROWID''')
 
 
 def safe_rollback(conn):
@@ -346,6 +385,148 @@ def _merged_sample_rows(conn, channel, start, end):
     return rows
 
 
+# ---------------------------------------------------------------------------
+# Protected packed windows: local evidence, damage detection and repair
+# ---------------------------------------------------------------------------
+
+def _table_exists(conn, name):
+    return conn.execute(
+        'SELECT 1 FROM sqlite_master WHERE type=? AND name=?',
+        ('table', name)).fetchone() is not None
+
+
+def _protection_rows(conn, channel):
+    """Return ``(start, end)`` of the channel's protected window or ``None``.
+
+    An old database without the protection tables simply has no protection.
+    """
+    try:
+        row = conn.execute(
+            'SELECT start, end FROM packed_protection WHERE channel=?',
+            (channel,)).fetchone()
+    except sqlite3.Error as exc:
+        if 'no such table' in str(exc).lower():
+            return None
+        raise
+    return row
+
+
+def _protected_tiles(conn, channel, start, end):
+    """Yield 512-aligned protected tile starts overlapping ``[start, end)``.
+
+    Only tiles still online are produced; a retired prefix is trimmed before
+    this helper is consulted by the gating layer.
+    """
+    window = _protection_rows(conn, channel)
+    if window is None:
+        return
+    pstart, pend = window
+    lo = max(start, pstart)
+    hi = min(end, pend)
+    if lo >= hi:
+        return
+    first = (lo // PROTECT_TILE) * PROTECT_TILE
+    tile = first
+    while tile < hi:
+        if tile + PROTECT_TILE > pstart:
+            yield tile
+        tile += PROTECT_TILE
+
+
+def _packed_tile_payload(conn, channel, tile):
+    """Reassemble the current packed bytes/presence of one protected tile.
+
+    A protected tile is always stored inside packed extents; the bytes of its
+    512 positions are gathered across the (normally one, tile-aligned) extent
+    rows that cover it.  Returns ``None`` when storage for the tile is missing
+    entirely, which is itself structural damage for a protected window.
+    """
+    end = tile + PROTECT_TILE
+    extents = _packed_extents(conn, channel, tile, end)
+    if not extents:
+        return None
+    data = bytearray(PROTECT_TILE)
+    present = bytearray(PROTECT_TILE // 8)
+    covered = 0
+    for pstart, count, blob, bits in extents:
+        lo = max(tile, pstart)
+        hi = min(end, pstart + count)
+        for idx in range(lo, hi):
+            offset = idx - pstart
+            rel = idx - tile
+            data[rel] = blob[offset]
+            if bits[offset >> 3] & (1 << (offset & 7)):
+                present[rel >> 3] |= 1 << (rel & 7)
+        covered += hi - lo
+    if covered != PROTECT_TILE:
+        return None
+    return bytes(data), bytes(present)
+
+
+def _evidence_payload(conn, channel, tile):
+    try:
+        row = conn.execute('''
+            SELECT data, present FROM sample_evidence
+            WHERE channel=? AND tile=?''', (channel, tile)).fetchone()
+    except sqlite3.Error as exc:
+        if 'no such table' in str(exc).lower():
+            return None
+        raise
+    return row
+
+
+def _first_damaged_tile(conn, channel, start, end):
+    """Return the start of the first damaged protected tile in range, or None.
+
+    A tile is damaged when its current packed bytes or presence bitmap no
+    longer equal the locally confirmed evidence (including missing storage or
+    missing evidence).  Missing evidence for a protected tile means the
+    original content can no longer be confirmed, which is reported as damage
+    rather than silently trusted.
+    """
+    if not _table_exists(conn, 'sample_evidence'):
+        return None
+    for tile in _protected_tiles(conn, channel, start, end):
+        evidence = _evidence_payload(conn, channel, tile)
+        current = _packed_tile_payload(conn, channel, tile)
+        if evidence is None or current is None or evidence != current:
+            return tile
+    return None
+
+
+def _assert_packed_healthy(conn, channel, start, end):
+    """Raise ``PackedDamage`` at the first damaged tile a request touches."""
+    damaged = _first_damaged_tile(conn, channel, start, end)
+    if damaged is not None:
+        raise PackedDamage(damaged)
+
+
+def _sync_evidence(conn, channel, tile_start, tile_end, data, present):
+    """Write confirmed evidence for one tile, but only when it is protected."""
+    window = _protection_rows(conn, channel)
+    if window is None:
+        return
+    pstart, pend = window
+    if tile_start >= pstart and tile_end <= pend:
+        conn.execute('''
+            INSERT INTO sample_evidence(channel, tile, data, present)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(channel, tile) DO UPDATE SET
+                data=excluded.data, present=excluded.present''',
+                     (channel, tile_start, bytes(data), bytes(present)))
+
+
+def _upsert_packed_tile(conn, channel, tile, data, present):
+    """Store one protected tile as its own tile-aligned packed extent."""
+    conn.execute('''
+        INSERT INTO sample_packed(channel, start, count, data, present)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(channel, start) DO UPDATE SET
+            count=excluded.count, data=excluded.data, present=excluded.present''',
+                 (channel, tile, PROTECT_TILE, bytes(data), bytes(present)))
+    _sync_evidence(conn, channel, tile, tile + PROTECT_TILE, data, present)
+
+
 def _apply_record_packed(conn, channel, start, data):
     """Route a ``record`` payload onto packed extents covering its interval.
 
@@ -385,6 +566,13 @@ def _apply_record_packed(conn, channel, start, data):
                 UPDATE sample_packed SET data=?, present=?
                 WHERE channel=? AND start=?''',
                 (bytes(buf), bytes(bitmap), channel, pstart))
+            # Protected tile rows are stored one 512-position extent each; a
+            # confirmed fill inside one must update the local evidence in the
+            # same transaction so a later corruption can still be restored to
+            # the content including this fill.
+            if count == PROTECT_TILE and pstart % PROTECT_TILE == 0:
+                _sync_evidence(conn, channel, pstart, pstart + count,
+                               buf, bitmap)
     return new_filled, covered
 
 
@@ -400,10 +588,18 @@ def _apply_correct_packed(conn, channel, start, data):
         buf = bytearray(blob)
         for idx in range(lo, hi):
             buf[idx - pstart] = data[idx - start]
+        # The presence bitmap is unchanged by a correction (every corrected
+        # index was present and quarantined).
         conn.execute('''
             UPDATE sample_packed SET data=?
             WHERE channel=? AND start=?''',
             (bytes(buf), channel, pstart))
+        if count == PROTECT_TILE and pstart % PROTECT_TILE == 0:
+            bits_row = conn.execute(
+                'SELECT present FROM sample_packed WHERE channel=? AND start=?',
+                (channel, pstart)).fetchone()
+            _sync_evidence(conn, channel, pstart, pend, buf,
+                           bits_row[0] if bits_row else b'')
     return covered
 
 
@@ -438,6 +634,33 @@ def _remove_packed_range(conn, channel, lo_idx, hi_idx):
                 VALUES (?, ?, ?, ?, ?)''',
                 (channel, rhi, new_count, blob[source_offset:source_offset + new_count],
                  _bitmap_slice(bits, source_offset, count)))
+        # A protected tile is indivisible as an online unit: retiring any part
+        # of it retires the whole tile, so its evidence is dropped and the
+        # protected window is trimmed to its surviving online portion.
+        if _table_exists(conn, 'sample_evidence'):
+            tlo = (lo_idx // PROTECT_TILE) * PROTECT_TILE
+            tile = tlo
+            while tile < hi_idx:
+                conn.execute(
+                    'DELETE FROM sample_evidence WHERE channel=? AND tile=?',
+                    (channel, tile))
+                tile += PROTECT_TILE
+            window = _protection_rows(conn, channel)
+            if window is not None:
+                pstart, pend = window
+                # Retirement removes a prefix: the new online lower bound is
+                # the first tile that is not fully retired.
+                new_start = max(
+                    pstart,
+                    ((hi_idx + PROTECT_TILE - 1) // PROTECT_TILE) * PROTECT_TILE)
+                if new_start >= pend:
+                    conn.execute(
+                        'DELETE FROM packed_protection WHERE channel=?',
+                        (channel,))
+                else:
+                    conn.execute('''
+                        UPDATE packed_protection SET start=?
+                        WHERE channel=?''', (new_start, channel))
 
 
 # A matching is an ordered chain over the feasible edges of a bipartite graph
@@ -763,6 +986,11 @@ class Reader:
         bounds(start, count)
         _check_not_retired(self._retired_lower, channel, start, count)
         end = start + count
+        # A protected tile whose packed bytes or presence bitmap were
+        # corrupted must never surface wrong readings or phantom holes.  Read
+        # sessions opened before the corruption keep their pinned snapshot and
+        # simply never reach the damaged packed rows.
+        _assert_packed_healthy(self.conn, channel, start, end)
         # Merged legacy rows + packed extents, all from this session's pinned
         # snapshot (a session opened before a compaction still sees its old
         # sample rows and an empty packed view).
@@ -825,6 +1053,7 @@ class Reader:
         bytes like any other.
         """
         end = start + count
+        _assert_packed_healthy(self.conn, channel, start, end)
         rows = _merged_sample_rows(self.conn, channel, start, end)
         mapping = self._clock_map(channel)
         if not mapping or not rows:
@@ -879,6 +1108,11 @@ class Editor:
         _check_not_retired(self._retired_lower, channel, start, len(data))
         end = start + len(data)
         conn = self.conn
+        # A write that touches a damaged protected tile is rejected wholesale,
+        # even when its bytes equal the corrupted bytes: matching the damage is
+        # not a successful resend.  Healthy tiles of the same protected window
+        # stay fully readable and writable.
+        _assert_packed_healthy(conn, channel, start, end)
         # One merged view of legacy rows and packed extents gives the exact
         # overlap contract: a stored zero is an existing value, a bitmap gap
         # is missing, and the first differing index is reported.
@@ -1110,7 +1344,8 @@ class Capture:
     def holes(self, channel, start, count):
         return self.window(channel, start, count).holes
 
-    def compact_samples(self, channel, start, count, *, checkpoint=None):
+    def compact_samples(self, channel, start, count, *, checkpoint=None,
+                        protect=False):
         """Compact one legal window of one channel into packed extents.
 
         The channel and interval use exactly the ``window`` validation and the
@@ -1120,6 +1355,18 @@ class Capture:
         ``sample_packed`` extent (one byte per index plus a presence bitmap),
         the legacy rows for the merged span are removed, and both changes
         commit atomically.  Returns ``None``.
+
+        ``protect=True`` additionally enables a protection window over the
+        request.  Each channel keeps at most one protection window; both the
+        start and the length must be multiples of 512 positions and the window
+        keeps this original interval upper bound.  Re-enabling the exact same
+        range is allowed (idempotent); requesting a different range while one
+        is already protected raises ``CaptureError`` and leaves the existing
+        protection untouched.  Protection is judged per 512-position tile and
+        persists with the commit; ordinary compactions, backfills, quarantine
+        corrections and retirement can neither remove it nor make an
+        un-repaired corruption trustworthy.  Old databases and windows without
+        protection behave exactly as before.
 
         ``checkpoint('prepared')`` is called after the window's original
         samples and gaps have been acquired and before the conversion commits
@@ -1136,6 +1383,13 @@ class Capture:
         bounds(start, count)
         if checkpoint is not None and not callable(checkpoint):
             raise CaptureError('checkpoint must be callable')
+        if type(protect) is not bool:
+            raise CaptureError('protect must be a boolean')
+        end = start + count
+        if protect and (start % PROTECT_TILE or count % PROTECT_TILE):
+            raise CaptureError(
+                f'protected window start and length must align to '
+                f'{PROTECT_TILE} positions')
         key = self._key
         with _maintenance_lock(key):
             # Phase 1: acquire the window as it is right now in a short read
@@ -1148,6 +1402,15 @@ class Capture:
                 try:
                     retired = _load_retired(prep, key)
                     _check_not_retired(retired, channel, start, count)
+                    # A protected window must not be enabled over an already
+                    # damaged range, so existing corruption can never be
+                    # accepted as new normal content.
+                    if protect:
+                        _assert_packed_healthy(prep, channel, start, end)
+                        existing = _protection_rows(prep, channel)
+                        if existing is not None and existing != (start, end):
+                            raise CaptureError(
+                                'channel already protects a different range')
                     Reader(prep, retired).window(channel, start, count)
                 except BaseException:
                     safe_rollback(prep)
@@ -1170,7 +1433,6 @@ class Capture:
                 try:
                     retired = _load_retired(conn, key)
                     _check_not_retired(retired, channel, start, count)
-                    end = start + count
                     extents = _packed_extents(conn, channel, start, end)
                     # Merge the requested window with any existing packed
                     # extents it overlaps (including partial overlaps), so
@@ -1180,29 +1442,30 @@ class Capture:
                     for pstart, pcnt, _blob, _bits in extents:
                         mstart = min(mstart, pstart)
                         mend = max(mend, pstart + pcnt)
-                    rows = _merged_sample_rows(conn, channel, mstart, mend)
-                    values = dict(rows)
-                    span = mend - mstart
-                    # Absent positions carry a placeholder byte; the bitmap is
-                    # the authoritative presence information, so a stored zero
-                    # is never confused with a gap.
-                    data = bytes(values.get(mstart + offset, 0)
-                                 for offset in range(span))
-                    present = _bitmap_build(
-                        (idx - mstart for idx in values), span)
-                    for pstart, _pcnt, _blob, _bits in extents:
-                        conn.execute(
-                            'DELETE FROM sample_packed WHERE channel=? AND start=?',
-                            (channel, pstart))
-                    conn.execute('''
-                        DELETE FROM sample
-                        WHERE channel=? AND idx>=? AND idx<?''',
-                        (channel, mstart, mend))
-                    conn.execute('''
-                        INSERT INTO sample_packed
-                            (channel, start, count, data, present)
-                        VALUES (?, ?, ?, ?, ?)''',
-                        (channel, mstart, span, data, bytes(present)))
+
+                    if not protect:
+                        # An unprotected compaction never disturbs an existing
+                        # protected window: rebuild only the unprotected head
+                        # and tail, leaving protected tile rows and evidence
+                        # exactly as they were confirmed.
+                        window = _protection_rows(conn, channel)
+                        if window is not None:
+                            self._compact_unprotected_parts(
+                                conn, channel, mstart, mend, window)
+                        else:
+                            self._write_merged_extent(
+                                conn, channel, mstart, mend, extents)
+                    else:
+                        # Re-check under the write lock: a different protection
+                        # range or damage appearing during the pause is refused
+                        # without touching the previously confirmed state.
+                        existing = _protection_rows(conn, channel)
+                        if existing is not None and existing != (start, end):
+                            raise CaptureError(
+                                'channel already protects a different range')
+                        _assert_packed_healthy(conn, channel, start, end)
+                        self._compact_protected_window(
+                            conn, channel, mstart, mend, start, end, extents)
                     conn.commit()
                 except BaseException:
                     safe_rollback(conn)
@@ -1210,6 +1473,251 @@ class Capture:
             finally:
                 conn.close()
         return None
+
+    @staticmethod
+    def _write_merged_extent(conn, channel, mstart, mend, extents):
+        """Fold ``[mstart, mend)`` into one ordinary (unprotected) extent."""
+        rows = _merged_sample_rows(conn, channel, mstart, mend)
+        values = dict(rows)
+        span = mend - mstart
+        data = bytes(values.get(mstart + offset, 0) for offset in range(span))
+        present = _bitmap_build((idx - mstart for idx in values), span)
+        for pstart, _pcnt, _blob, _bits in extents:
+            conn.execute(
+                'DELETE FROM sample_packed WHERE channel=? AND start=?',
+                (channel, pstart))
+        conn.execute('''
+            DELETE FROM sample
+            WHERE channel=? AND idx>=? AND idx<?''',
+                     (channel, mstart, mend))
+        conn.execute('''
+            INSERT INTO sample_packed
+                (channel, start, count, data, present)
+            VALUES (?, ?, ?, ?, ?)''',
+                     (channel, mstart, span, data, bytes(present)))
+
+    def _compact_unprotected_parts(self, conn, channel, mstart, mend, window):
+        """Compact an unprotected request while preserving protected tiles.
+
+        The protected span is skipped wholesale; the unprotected head and tail
+        of the merged interval are each folded into their own ordinary extent.
+        """
+        pstart, pend = window
+        head_hi = min(mend, pstart)
+        tail_lo = max(mstart, pend)
+        if mstart < head_hi:
+            self._rebuild_plain_span(conn, channel, mstart, head_hi)
+        if tail_lo < mend:
+            self._rebuild_plain_span(conn, channel, tail_lo, mend)
+
+    @staticmethod
+    def _rebuild_plain_span(conn, channel, lo, hi):
+        """Replace the packed storage of a wholly unprotected ``[lo, hi)``."""
+        window = _protection_rows(conn, channel)
+        if window is not None:
+            pstart, pend = window
+            if lo < pend and hi > pstart:
+                # Internal invariant: callers split the merged span so a plain
+                # rebuild never overlaps a protected tile.  Hitting this means
+                # a programming error rather than recoverable corruption.
+                raise CaptureError(
+                    'unprotected compaction would touch a protected window')
+        extents = _packed_extents(conn, channel, lo, hi)
+        for pstart, _pcnt, _blob, _bits in extents:
+            conn.execute(
+                'DELETE FROM sample_packed WHERE channel=? AND start=?',
+                (channel, pstart))
+        rows = _merged_sample_rows(conn, channel, lo, hi)
+        values = dict(rows)
+        span = hi - lo
+        data = bytes(values.get(lo + offset, 0) for offset in range(span))
+        present = _bitmap_build((idx - lo for idx in values), span)
+        conn.execute('''
+            DELETE FROM sample WHERE channel=? AND idx>=? AND idx<?''',
+                     (channel, lo, hi))
+        conn.execute('''
+            INSERT INTO sample_packed
+                (channel, start, count, data, present)
+            VALUES (?, ?, ?, ?, ?)''',
+                     (channel, lo, span, data, bytes(present)))
+
+    def _compact_protected_window(self, conn, channel, mstart, mend,
+                                  protect_start, protect_end, extents):
+        """Build tile-aligned protected extents plus local recovery evidence.
+
+        The protected range ``[protect_start, protect_end)`` is stored as one
+        512-position packed extent per tile, each mirrored by a confirmed
+        ``sample_evidence`` row.  Any unprotected head/tail of the merged
+        interval becomes an ordinary extent.
+        """
+        # Capture the current merged logical view BEFORE removing any row, so
+        # every byte and presence bit is preserved through the rebuild.
+        values = dict(_merged_sample_rows(conn, channel, mstart, mend))
+        # Remove the old overlapping extents; everything is rebuilt below from
+        # the captured view, so no byte or presence bit is lost.
+        for pstart, _pcnt, _blob, _bits in extents:
+            conn.execute(
+                'DELETE FROM sample_packed WHERE channel=? AND start=?',
+                (channel, pstart))
+        conn.execute('''
+            DELETE FROM sample
+            WHERE channel=? AND idx>=? AND idx<?''',
+                     (channel, mstart, mend))
+        # Unprotected head and tail (empty for a fully aligned request).
+        if mstart < protect_start:
+            self._insert_plain_extent(conn, channel, mstart, protect_start,
+                                      values)
+        if protect_end < mend:
+            self._insert_plain_extent(conn, channel, protect_end, mend, values)
+        # Register the protection window first so every protected tile upsert
+        # below also writes its confirmed evidence in the same transaction.
+        conn.execute('''
+            INSERT INTO packed_protection(channel, start, end)
+            VALUES (?, ?, ?)
+            ON CONFLICT(channel) DO UPDATE SET
+                start=excluded.start, end=excluded.end''',
+                     (channel, protect_start, protect_end))
+        # Protected tiles, each with its confirmed evidence.
+        tile = protect_start
+        while tile < protect_end:
+            data = bytearray(PROTECT_TILE)
+            offsets = []
+            for offset in range(PROTECT_TILE):
+                idx = tile + offset
+                if idx in values:
+                    data[offset] = values[idx]
+                    offsets.append(offset)
+            present = _bitmap_build(offsets, PROTECT_TILE)
+            _upsert_packed_tile(conn, channel, tile, data, present)
+            tile += PROTECT_TILE
+
+    @staticmethod
+    def _insert_plain_extent(conn, channel, lo, hi, values):
+        span = hi - lo
+        offsets = [idx - lo for idx in range(lo, hi) if idx in values]
+        data = bytes(values.get(lo + offset, 0) for offset in range(span))
+        present = _bitmap_build(offsets, span)
+        conn.execute('''
+            INSERT INTO sample_packed
+                (channel, start, count, data, present)
+            VALUES (?, ?, ?, ?, ?)''',
+                     (channel, lo, span, data, bytes(present)))
+
+    def repair_samples(self, channel, start, count, *, checkpoint=None):
+        """Restore corrupted protected packed tiles from local evidence.
+
+        Channel, interval and retirement validation are the same as
+        ``window``'s.  Every protected tile the request touches is checked
+        against its confirmed ``sample_evidence``; damaged tiles are restored
+        to the last confirmed bytes and real gaps, including the part of a
+        tile that lies outside the request while still online.  The return
+        value is the number of tiles actually recovered (``0`` when nothing
+        was damaged).  Healthy tiles are read and written normally throughout.
+
+        If the evidence needed to confirm a tile's original content is itself
+        missing or corrupted, ``PackedDamage`` is raised and no sample is
+        changed.  ``checkpoint('repair_prepared')`` is an observation point
+        after the repair basis has been gathered and before anything is
+        committed; while it is paused an independent capture process can fill
+        and commit healthy tiles.  A process force-killed at the pause leaves
+        every damaged tile still refused and every healthy backfill intact,
+        and a later successful repair never withdraws a confirmed fill and
+        never alters quarantine markers or the clock.
+        """
+        valid_channel(channel)
+        bounds(start, count)
+        if checkpoint is not None and not callable(checkpoint):
+            raise CaptureError('checkpoint must be callable')
+        end = start + count
+        key = self._key
+        with _maintenance_lock(key):
+            # Phase 1: gather the repair basis in a short read transaction and
+            # verify the evidence itself is sufficient.  No write lock or
+            # connection is held across the callback, so healthy capture writes
+            # can commit while the repair is paused.
+            prep = self._connect_with_state()
+            try:
+                prep.execute('BEGIN')
+                try:
+                    retired = _load_retired(prep, key)
+                    _check_not_retired(retired, channel, start, count)
+                    if not _table_exists(prep, 'sample_evidence') or \
+                            _protection_rows(prep, channel) is None:
+                        # Nothing protected here: there is no repairable damage.
+                        planned = []
+                    else:
+                        planned = list(self._repair_plan(
+                            prep, channel, start, end))
+                except BaseException:
+                    safe_rollback(prep)
+                    raise
+                else:
+                    prep.commit()
+            finally:
+                prep.close()
+
+            if checkpoint is not None:
+                checkpoint('repair_prepared')
+
+            if not planned:
+                return 0
+
+            # Phase 2: take the write lock and re-detect against the current
+            # committed state: a tile may already have been repaired, a healthy
+            # fill may have landed during the pause, or new damage may have
+            # appeared.  Every tile that is still damaged is restored from its
+            # confirmed evidence; healthy tiles are never rewritten.
+            conn = self._connect_with_state()
+            try:
+                conn.execute('BEGIN IMMEDIATE')
+                try:
+                    retired = _load_retired(conn, key)
+                    _check_not_retired(retired, channel, start, count)
+                    if _protection_rows(conn, channel) is None or \
+                            not _table_exists(conn, 'sample_evidence'):
+                        conn.commit()
+                        return 0
+                    # Rebuild the plan under the write lock so the return
+                    # value counts exactly the tiles restored by this commit.
+                    damaged_tiles = list(
+                        self._repair_plan(conn, channel, start, end))
+                    restored = 0
+                    for tile in damaged_tiles:
+                        evidence = _evidence_payload(conn, channel, tile)
+                        if evidence is None:
+                            raise PackedDamage(tile)
+                        # Restore the full tile: both the bytes and the real
+                        # gap bitmap come from the last confirmed evidence.
+                        data, present = evidence
+                        _upsert_packed_tile(conn, channel, tile, data, present)
+                        restored += 1
+                    # Re-verify the whole requested span before committing, so
+                    # a repair never leaves behind a tile it could not confirm.
+                    damaged = _first_damaged_tile(conn, channel, start, end)
+                    if damaged is not None:
+                        raise PackedDamage(damaged)
+                    conn.commit()
+                except BaseException:
+                    safe_rollback(conn)
+                    raise
+            finally:
+                conn.close()
+        return restored
+
+    @staticmethod
+    def _repair_plan(conn, channel, start, end):
+        """Yield damaged protected tile starts, validating evidence sufficiency.
+
+        A tile whose evidence is missing cannot be confirmed and is reported
+        as damage; the caller then refuses to modify any sample.
+        """
+        for tile in _protected_tiles(conn, channel, start, end):
+            evidence = _evidence_payload(conn, channel, tile)
+            current = _packed_tile_payload(conn, channel, tile)
+            if evidence is None:
+                raise PackedDamage(tile)
+            if current is None or current != evidence:
+                yield tile
 
     def quarantine(self, channel, start, count):
         """Mark every sample in ``[start, start+count)`` as untrusted.
@@ -1225,6 +1733,7 @@ class Capture:
             conn.execute('BEGIN IMMEDIATE')
             _check_not_retired(_load_retired(conn, self._key),
                                channel, start, count)
+            _assert_packed_healthy(conn, channel, start, end)
             present = conn.execute('''
                 SELECT COUNT(*) FROM sample
                 WHERE channel=? AND idx>=? AND idx<?
@@ -1272,6 +1781,7 @@ class Capture:
             conn.execute('BEGIN IMMEDIATE')
             _check_not_retired(_load_retired(conn, self._key),
                                channel, start, count)
+            _assert_packed_healthy(conn, channel, start, end)
             quarantined = conn.execute('''
                 SELECT COUNT(*) FROM quarantine
                 WHERE channel=? AND idx>=? AND idx<?
@@ -1430,6 +1940,8 @@ class Capture:
                         length = upper - lower
                         if length <= 0 or length > LIMIT:
                             raise CaptureError('invalid archive prefix length')
+                        # Never archive corrupted readings or phantom gaps.
+                        _assert_packed_healthy(conn, channel, lower, upper)
                         # One snapshot transaction fixes samples, holes and
                         # quarantine markers at the same read viewpoint.
                         conn.execute('''
@@ -1614,6 +2126,7 @@ class Capture:
             PRIMARY KEY(channel, idx)) WITHOUT ROWID''')
         conn.execute('DELETE FROM temp._compact_logical_sample')
         for channel, lower, upper in prefixes:
+            _assert_packed_healthy(conn, channel, lower, upper)
             conn.execute('''
                 INSERT INTO temp._compact_logical_sample(channel, idx, val)
                 SELECT channel, idx, val FROM main.sample

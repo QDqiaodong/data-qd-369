@@ -34,6 +34,28 @@ python3 -B acceptance_compact.py /path/to/dir     # use an explicit empty local 
 
 The focused regression suite is `test_compact_samples.py` (also collected by `python3 -B -m unittest -v`); it includes the SIGKILL-at-`prepared` plus independent backfill process, the conflict/suffix sequence, snapshot and threading checks, and the quarantine/clock/archive/retire compatibility fixture.
 
+## Protected packed windows and local repair
+
+Equal-length damage to a compacted extent — a flipped sample byte or a flipped presence bit — is otherwise invisible to SQLite: the library still opens, but `window()` could report the wrong byte as a reading or a flipped bit as a missing sample, and `record()` would then accept a rewrite built on that mistake. A protection window makes that damage detectable and locally recoverable.
+
+```python
+store.compact_samples(channel, start, count, *, protect=True)
+store.repair_samples(channel, start, count, *, checkpoint=None)  # recovered tile count
+```
+
+`protect=True` is a keyword-only option of `compact_samples` (it defaults to `False`, so old callers and old databases behave exactly as before). Each channel keeps at most one protected window: the start and the length must both be multiples of 512 positions, and the window keeps this original interval upper bound. Re-enabling the exact same range is idempotent; an unaligned request or a different range while one is already protected raises `CaptureError` and leaves the existing protection untouched. A window is judged independently per 512-position tile. Protection is committed durably, so later ordinary compactions, backfills, quarantine corrections and retirement can neither remove it nor make an unrepaired corruption trustworthy; retirement trims the window to its surviving online tiles, which stay protected.
+
+When protection is enabled each tile is stored as its own tile-aligned `sample_packed` extent, mirrored by a confirmed row in `sample_evidence` holding that tile's last committed bytes and presence bitmap. Every later confirmed change to a protected tile (a true-gap fill or a correction) updates its evidence in the same transaction. If a tile's packed bytes or presence bitmap are changed with an equal-length edit while the database structure, the other tiles and the evidence stay intact, any request touching that tile raises `PackedDamage` (a `CaptureError` subclass whose `.start` is the beginning of the first damaged tile the request touches). `window()`, `holes()`, clock matching, review windows and on-line archiving never hand out the corrupted reading or the phantom gap, and `record()` rejects a write that touches the damaged tile as a whole — even when the payload equals the corrupted bytes — while healthy tiles of the same window keep the ordinary same-value resend, differing-value conflict and true-gap fill rules. A read session opened before the corruption keeps its entry-time WAL snapshot and never reaches the damaged rows.
+
+`repair_samples(channel, start, count)` uses the same channel, interval and retirement validation as `window()`. It returns the number of tiles the request touched that were actually restored (`0` when nothing is damaged); restoring a tile restores its full 512 positions, including any part outside the request that is still online, to the last confirmed bytes and real gaps. If the evidence cannot confirm a tile's original content (for example the evidence row is missing), it raises `PackedDamage` and changes no sample. `checkpoint('repair_prepared')` fires after the repair basis is gathered and before anything is committed; while it is paused an independent capture process can fill and commit healthy tiles. A process force-killed at that pause leaves damaged tiles still refused and every healthy backfill intact, and a later successful repair never withdraws a fill confirmed before or during the pause and never changes quarantine markers or the clock.
+
+The focused regression suite is `test_packed_protection.py` and the end-to-end scenarios (including a SIGKILL at the first `repair_prepared` and the 4 MiB disk budget) live in `acceptance_protect.py`, both collected by `python3 -B -m unittest -v`.
+
+```sh
+python3 -B acceptance_protect.py                 # fresh workspace under /tmp
+python3 -B acceptance_protect.py /path/to/dir     # use an explicit empty local directory
+```
+
 ## Quarantine, correction and review delivery
 
 A segment judged to use the wrong calibration is quarantined by exact index range and later corrected at the same indices. Quarantine state is separate from the raw sample table: the original `window()`/`holes()` and long-lived read sessions keep reporting the stored bytes and the real gaps, so forensic reads never rewrite history.
