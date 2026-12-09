@@ -37,6 +37,40 @@ with store.review(channel, start, count) as view:
 
 Old databases created by the original schema open directly: the quarantine tables and event log are created lazily (and by `Capture.initialize` for new databases).
 
+## Prefix archiving, retirement and disk reclamation
+
+Once a segment has been handed to the field, its on-line storage can be retired against a standalone sample archive. The archive is itself a single SQLite file that can be read without the on-line library, and only an archive whose prefix still matches the live bytes is allowed to retire anything.
+
+```python
+store.archive_prefix({'ch0': 57344, 'ch1': 57344}, 'archives/run.sqlite')  # None
+window = Capture.archived_window('archives/run.sqlite', 'ch0', 0, 4096)   # Window
+```
+
+`archive_prefix(cuts, destination)` takes a mapping of 1 to 8 channel names to an exclusive prefix end. Each prefix starts at the channel's current on-line lower bound (initially zero); its length stays within the 65,536 window cap, and the destination must be a local path that does not exist yet. Raw samples, real holes and quarantine markers are fixed under one read viewpoint in a single transaction, so quarantined values are saved as their original bytes. The result is one plain database file in another directory. `archived_window(destination, channel, start, count)` is a class method that reconstructs an original-format `Window` from the archive alone; a missing archive, an out-of-range request, or a malformed file raises `CaptureError`.
+
+```python
+store.retire_prefix('archives/run.sqlite')                    # None
+store.retire_prefix('archives/run.sqlite', checkpoint=cb)     # cb('retired') pauses
+store.reclaim(checkpoint=cb)                                  # cb('reclaimed') pauses
+```
+
+`retire_prefix` only succeeds when every archived prefix still begins at the channel's current lower bound and the current raw bytes and quarantine markers match the archive byte for byte. If the field's older copy still contains a hole that has since been backfilled (or any channel changed), the whole request raises `CaptureError` and no lower bound moves. On success the new lower bounds and the removal of the retired rows commit atomically, are enforced on reopen, and `checkpoint('retired')` pauses once that state is durable but before the call returns. A process killed at that pause leaves the retirement and the archive fully intact.
+
+After retirement, read sessions already open keep their original viewpoint. Newly opened `window`, `holes`, `review`, `record`, `quarantine` and `correct` requests that include any retired position fail wholesale with `RetiredSample` (a `CaptureError` subclass); `.index` is the first retired position in the request. Requests that never touch the boundary behave exactly as before, including writes of late packets to live indices. A late packet that straddles the boundary is rejected as a whole.
+
+`reclaim()` returns the retired data's on-line disk space to the filesystem once every original read session in the process has closed (it raises `CaptureError` otherwise). It rewrites the database in place, so the path and inode stay valid and idle connections keep working; it is safe to rerun. `checkpoint('reclaimed')` fires after the space has been handed back and before the call returns, and a capture write can still finish while the callback is paused. Killing the process there survives reopen: current samples, quarantine and lower bounds remain usable and the reclaim can simply be redone. The store always reopens from its original path.
+
+## Retirement acceptance scenario
+
+`acceptance_retire.py` reproduces the end-to-end retirement acceptance: eight channels of 65,536 samples with the first position of one channel missing, an archive of the first 57,344 positions, backfilling the hole so the earlier archive fails retirement as a whole, then a fresh archive that retires the prefixes. A separate long-lived read process keeps its pre-retirement viewpoint while a maintenance process is killed at the `retired` pause; a live write still completes and a boundary-straddling late packet is rejected. After reopen, a reclaim process is killed twice at the `reclaimed` pause; including deleted regular files still held open by related processes, the on-line directory's regular-file logical total stays at or below 40% of the pre-archive baseline (the observed result is about 12%), while the archive in the other directory remains independently readable.
+
+```sh
+python3 -B acceptance_retire.py                 # fresh workspace under /tmp
+python3 -B acceptance_retire.py /path/to/dir    # use an explicit empty local directory
+```
+
+The focused regression suite for this behavior is `test_archive_retire.py` (also collected by `python3 -B -m unittest -v`).
+
 ## Acceptance scenario
 
 `acceptance.py` reproduces the space and forensic acceptance: eight channels of 65,536 samples in a Linux local directory, a baseline measured from regular-file logical lengths after all connections close, two overlapping review views held across 24 alternating quarantine/correct rounds on one 32,768-sample segment, space checks after every operation and at both checkpoint pauses and SIGKILL-reopen points (counting directory files plus deleted files held by related processes, each inode once; the observed peak excess is about 1.4 MiB against the 6 MiB limit), plus the two kill/reopen checks and the old-view/fresh-view delivery assertions.
