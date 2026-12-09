@@ -15,6 +15,8 @@ touches them with ``RetiredSample``; read sessions opened earlier keep their
 original viewpoint.  ``Capture.reclaim`` returns the retired space to the
 filesystem once those read sessions are closed.
 """
+from array import array
+from bisect import bisect_left, bisect_right
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,7 +25,10 @@ import threading
 
 LIMIT = 65536
 LAST_INDEX = (1 << 63) - 2
+MAX_TICK = (1 << 63) - 1
 MAX_REVIEW_VIEWS = 2
+MAX_CLOCK_SEGMENTS = 64
+MATCH_LIMIT = 4096
 ARCHIVE_MAGIC = 'sample-capture-archive/v1'
 MAX_ARCHIVE_CHANNELS = 8
 
@@ -71,7 +76,7 @@ def bounds(start, count):
 
 
 def ensure_schema(conn):
-    """Create the quarantine and retirement tables.  Safe for old databases."""
+    """Create the quarantine, retirement and clock tables.  Safe for old databases."""
     conn.execute('''CREATE TABLE IF NOT EXISTS quarantine (
         channel TEXT NOT NULL, idx INTEGER NOT NULL,
         PRIMARY KEY(channel, idx)) WITHOUT ROWID''')
@@ -83,6 +88,18 @@ def ensure_schema(conn):
     conn.execute('''CREATE TABLE IF NOT EXISTS retired_prefix (
         channel TEXT NOT NULL PRIMARY KEY, lower_bound INTEGER NOT NULL)
         WITHOUT ROWID''')
+    # Clock calibration.  ``clock_segment`` preserves the registered segments
+    # while ``clock_mapping`` is the expanded index->tick view that readers and
+    # the sample join use directly.  A whole-channel replacement rewrites both
+    # tables in one transaction, so they never describe different calibrations.
+    conn.execute('''CREATE TABLE IF NOT EXISTS clock_segment (
+        channel TEXT NOT NULL, seg INTEGER NOT NULL,
+        start INTEGER NOT NULL, count INTEGER NOT NULL,
+        tick INTEGER NOT NULL, period INTEGER NOT NULL,
+        PRIMARY KEY(channel, seg)) WITHOUT ROWID''')
+    conn.execute('''CREATE TABLE IF NOT EXISTS clock_mapping (
+        channel TEXT NOT NULL, idx INTEGER NOT NULL, tick INTEGER NOT NULL,
+        PRIMARY KEY(channel, idx)) WITHOUT ROWID''')
 
 
 def safe_rollback(conn):
@@ -165,6 +182,296 @@ def _validate_cuts(cuts):
     return spec
 
 
+def _plain_int(value):
+    """True for real integers only (``bool`` is rejected like other bad types)."""
+    return type(value) is int
+
+
+def _validate_clock_segments(segments):
+    """Validate a clock calibration payload; return the cleaned tuple list.
+
+    Segments must be 1..64 four-tuples of plain integers, sorted by index,
+    non-overlapping, with non-negative starting ticks and positive periods; the
+    ticks of every calibrated position in index order must be strictly
+    increasing and the final tick must stay below ``2**63``.
+    """
+    if type(segments) not in (list, tuple) or not 1 <= len(segments) <= MAX_CLOCK_SEGMENTS:
+        raise CaptureError(
+            f'clock calibration needs 1 to {MAX_CLOCK_SEGMENTS} segments')
+    cleaned = []
+    prev_end = -1
+    prev_tick = None
+    for segment in segments:
+        if type(segment) is not tuple or len(segment) != 4:
+            raise CaptureError('each clock segment must be a 4-tuple')
+        start, count, tick, period = segment
+        if not all(_plain_int(v) for v in segment):
+            raise CaptureError('clock segment fields must be integers')
+        if start < 0 or start > LAST_INDEX:
+            raise CaptureError('clock segment starts outside the index space')
+        if count < 1:
+            raise CaptureError('clock segment count must be a positive integer')
+        end = start + count
+        if end > LAST_INDEX + 1:
+            raise CaptureError('clock segment runs past the index space')
+        if start <= prev_end:
+            raise CaptureError('clock segments must be sorted and non-overlapping')
+        if tick < 0 or tick > MAX_TICK:
+            raise CaptureError('clock ticks must be between 0 and 2**63-1')
+        if period <= 0:
+            raise CaptureError('clock period must be a positive integer')
+        last_tick = tick + (count - 1) * period
+        if last_tick > MAX_TICK:
+            raise CaptureError('last clock tick must not exceed 2**63-1')
+        if prev_tick is not None and tick <= prev_tick:
+            raise CaptureError(
+                'calibrated ticks must be strictly increasing across segments')
+        cleaned.append((start, count, tick, period))
+        prev_end = end - 1
+        prev_tick = last_tick
+    return tuple(cleaned)
+
+
+def _match_bounds(start, count):
+    """Validate a ``match`` window (same index rules, cap of 4,096)."""
+    if not _plain_int(start) or not _plain_int(count) or start < 0 \
+            or not 1 <= count <= MATCH_LIMIT or start + count > LAST_INDEX + 1:
+        raise CaptureError('invalid match window')
+
+
+# A matching is an ordered chain over the feasible edges of a bipartite graph
+# whose sides are sorted by index (and therefore by strictly increasing tick).
+# Edge counts above this switch to the linear-space divide-and-conquer path so
+# the packed sparse structures never approach the 3 MiB heap budget.
+_SPARSE_EDGE_LIMIT = 150000
+
+
+def _count_feasible_edges(left_ticks, right_ticks, tolerance):
+    total = 0
+    for tick in left_ticks:
+        total += (bisect_right(right_ticks, tick + tolerance)
+                  - bisect_left(right_ticks, tick - tolerance))
+    return total
+
+
+def _chain_sparse(left, right, tolerance):
+    """Maximum-weight chain with packed segment trees and edge nodes.
+
+    Two parallel segment trees over right positions hold, for every range, the
+    best chain (its pair count and total distance) and the edge node achieving
+    it.  A prefix query over leaves ``[0, j)`` therefore returns the optimum and
+    its predecessor edge node.  All predecessor queries for one left candidate
+    are resolved before that candidate's edges are applied, so a position can
+    join at most one pair.  Persistent edge nodes keep predecessor pointers for
+    reconstruction.  Counts and node ids live in packed :mod:`array` storage;
+    only the tree's distance cells hold Python ints, because a total distance
+    can legitimately exceed 64 bits when ticks approach the 2**63 limit.
+    """
+    n = len(left)
+    m = len(right)
+    left_ticks = [item[1] for item in left]
+    right_ticks = [item[1] for item in right]
+
+    size = 1
+    while size < m:
+        size <<= 1
+    # Count zero marks an unreachable cell; every real chain has count >= 1.
+    tree_count = array('i', [0]) * (2 * size)
+    tree_cost = [0] * (2 * size)
+    tree_node = array('i', [-1]) * (2 * size)
+    edge_right = array('I')
+    edge_left = array('I')
+    edge_prev = array('i')
+
+    def prefix_best(hi):
+        """Best (count, cost, node id) over leaves [0, hi); unreachable -> 0s."""
+        lo, end = size, size + hi
+        best_count, best_cost, best_node = 0, 0, -1
+        while lo < end:
+            if lo & 1:
+                count = tree_count[lo]
+                if count and (best_count == 0 or count > best_count or
+                              (count == best_count and tree_cost[lo] < best_cost)):
+                    best_count = count
+                    best_cost = tree_cost[lo]
+                    best_node = tree_node[lo]
+                lo += 1
+            if end & 1:
+                end -= 1
+                count = tree_count[end]
+                if count and (best_count == 0 or count > best_count or
+                              (count == best_count and tree_cost[end] < best_cost)):
+                    best_count = count
+                    best_cost = tree_cost[end]
+                    best_node = tree_node[end]
+            lo >>= 1
+            end >>= 1
+        return best_count, best_cost, best_node
+
+    def better(pos, left_pos, right_pos):
+        lc, rc = tree_count[left_pos], tree_count[right_pos]
+        if rc == 0 or (lc != 0 and (lc > rc or (
+                lc == rc and tree_cost[left_pos] <= tree_cost[right_pos]))):
+            tree_count[pos] = lc
+            tree_cost[pos] = tree_cost[left_pos]
+            tree_node[pos] = tree_node[left_pos]
+        else:
+            tree_count[pos] = rc
+            tree_cost[pos] = tree_cost[right_pos]
+            tree_node[pos] = tree_node[right_pos]
+
+    for i in range(n):
+        lower = bisect_left(right_ticks, left_ticks[i] - tolerance)
+        upper = bisect_right(right_ticks, left_ticks[i] + tolerance)
+        planned = []
+        for j in range(lower, upper):
+            base_count, base_cost, pred = prefix_best(j)
+            take_count = base_count + 1
+            take_cost = base_cost + abs(left_ticks[i] - right_ticks[j])
+            planned.append((j, take_count, take_cost, pred))
+        for j, take_count, take_cost, pred in planned:
+            leaf = size + j
+            current = tree_count[leaf]
+            if current and (current > take_count or
+                            (current == take_count and tree_cost[leaf] <= take_cost)):
+                continue
+            node_id = len(edge_right)
+            edge_right.append(j)
+            edge_left.append(i)
+            edge_prev.append(pred)
+            tree_count[leaf] = take_count
+            tree_cost[leaf] = take_cost
+            tree_node[leaf] = node_id
+            pos = leaf >> 1
+            while pos:
+                better(pos, pos << 1, pos << 1 | 1)
+                pos >>= 1
+
+    if tree_count[1] == 0:
+        return ()
+    _count, _cost, node = prefix_best(m)
+    chain = []
+    while node != -1:
+        chain.append(node)
+        node = edge_prev[node]
+    chain.reverse()
+    return tuple(
+        (left[edge_left[q]][0], right[edge_right[q]][0],
+         left[edge_left[q]][1], right[edge_right[q]][1],
+         left[edge_left[q]][2], right[edge_right[q]][2])
+        for q in chain)
+
+
+def _chain_forward(left_ticks, right_ticks, tolerance, i1, i2, j1, j2, big):
+    width = j2 - j1
+    prev = [0] * (width + 1)
+    for i in range(i1, i2):
+        cur = [0] * (width + 1)
+        lo = max(bisect_left(right_ticks, left_ticks[i] - tolerance) - j1, 0)
+        hi = min(bisect_right(right_ticks, left_ticks[i] + tolerance) - j1, width)
+        for jj in range(width):
+            best = prev[jj + 1] if prev[jj + 1] >= cur[jj] else cur[jj]
+            if lo <= jj < hi:
+                take = prev[jj] + big - abs(
+                    left_ticks[i] - right_ticks[j1 + jj])
+                if take > best:
+                    best = take
+            cur[jj + 1] = best
+        prev = cur
+    return prev
+
+
+def _chain_backward(left_ticks, right_ticks, tolerance, i1, i2, j1, j2, big):
+    width = j2 - j1
+    nxt = [0] * (width + 1)
+    for i in range(i2 - 1, i1 - 1, -1):
+        cur = [0] * (width + 1)
+        lo = max(bisect_left(right_ticks, left_ticks[i] - tolerance) - j1, 0)
+        hi = min(bisect_right(right_ticks, left_ticks[i] + tolerance) - j1, width)
+        for jj in range(width - 1, -1, -1):
+            best = nxt[jj] if nxt[jj] >= cur[jj + 1] else cur[jj + 1]
+            if lo <= jj < hi:
+                take = nxt[jj + 1] + big - abs(
+                    left_ticks[i] - right_ticks[j1 + jj])
+                if take > best:
+                    best = take
+            cur[jj] = best
+        nxt = cur
+    return nxt
+
+
+def _chain_dense(left, right, tolerance):
+    """Hirschberg-style linear-space reconstruction for very dense windows."""
+    n = len(left)
+    m = len(right)
+    left_ticks = [item[1] for item in left]
+    right_ticks = [item[1] for item in right]
+    big = min(n, m) * tolerance + 1
+    edges = []
+
+    def hirsch(i1, i2, j1, j2):
+        if i1 == i2 or j1 == j2:
+            return
+        if i2 - i1 == 1:
+            i = i1
+            lo = max(bisect_left(right_ticks, left_ticks[i] - tolerance), j1)
+            hi = min(bisect_right(right_ticks, left_ticks[i] + tolerance), j2)
+            best_j, best_w = -1, 0
+            for j in range(lo, hi):
+                weight = big - abs(left_ticks[i] - right_ticks[j])
+                if weight > best_w:
+                    best_w, best_j = weight, j
+            if best_j >= 0:
+                edges.append((i1, best_j))
+            return
+        imid = (i1 + i2) // 2
+        fwd = _chain_forward(left_ticks, right_ticks, tolerance,
+                             i1, imid, j1, j2, big)
+        bwd = _chain_backward(left_ticks, right_ticks, tolerance,
+                              imid, i2, j1, j2, big)
+        best_cut, best_val = j1, None
+        for offset in range(j2 - j1 + 1):
+            value = fwd[offset] + bwd[offset]
+            if best_val is None or value > best_val:
+                best_val, best_cut = value, j1 + offset
+        hirsch(i1, imid, j1, best_cut)
+        hirsch(imid, i2, best_cut, j2)
+
+    hirsch(0, n, 0, m)
+    edges.sort()
+    return tuple(
+        (left[i][0], right[j][0], left[i][1], right[j][1],
+         left[i][2], right[j][2])
+        for i, j in edges)
+
+
+def _optimal_matching(left, right, tolerance):
+    """Maximum-cardinality, minimum-total-distance matching of candidate lists.
+
+    ``left``/``right`` are tuples of ``(index, tick, value)`` ordered by index
+    (their ticks are therefore strictly increasing).  Each position may appear
+    in at most one pair, both sides stay index-increasing, and every pair's
+    absolute tick difference must stay within ``tolerance``.  Among all
+    maximum-cardinality pairings the one with the smallest sum of absolute tick
+    differences is returned as a tuple of
+    ``(left_index, right_index, left_tick, right_tick, left_value, right_value)``
+    ordered by left index.
+
+    A packed weighted-chain segment tree handles the normal sparse windows;
+    extremely dense windows fall back to a linear-space divide-and-conquer
+    reconstruction so the temporary heap stays bounded regardless of density.
+    """
+    if not left or not right:
+        return ()
+    left_ticks = [item[1] for item in left]
+    right_ticks = [item[1] for item in right]
+    if _count_feasible_edges(left_ticks, right_ticks, tolerance) <= _SPARSE_EDGE_LIMIT:
+        return _chain_sparse(left, right, tolerance)
+    return _chain_dense(left, right, tolerance)
+
+
+
+
 def _open_archive(destination):
     """Open and fully validate a standalone archive; raise CaptureError.
 
@@ -245,6 +552,10 @@ class Reader:
         # Frozen at session creation: read sessions opened before a retirement
         # keep their original viewpoint even after the prefix is retired.
         self._retired_lower = dict(retired_lower or ())
+        # Clock mappings are fetched through this session's pinned snapshot, so
+        # a later ``set_clock`` cannot change what this reader reports.  Each
+        # channel's mapping is cached lazily as parallel index/tick tuples.
+        self._clock_cache: dict[str, tuple[tuple[int, ...], tuple[int, ...]] | None] = {}
 
     def window(self, channel, start, count):
         valid_channel(channel)
@@ -271,6 +582,77 @@ class Reader:
         if cursor < end:
             holes.append((cursor, end))
         return Window(tuple(runs), tuple(holes))
+
+    def _clock_map(self, channel):
+        """Return cached ``(indices, ticks)`` for a channel from this snapshot."""
+        mapping = self._clock_cache.get(channel)
+        if mapping is None and channel not in self._clock_cache:
+            rows = self.conn.execute('''
+                SELECT idx, tick FROM clock_mapping
+                WHERE channel=? ORDER BY idx''', (channel,)).fetchall()
+            if rows:
+                mapping = (tuple(r[0] for r in rows), tuple(r[1] for r in rows))
+            else:
+                mapping = ()
+            self._clock_cache[channel] = mapping
+        return mapping
+
+    def clock_at(self, channel, index):
+        """Return the calibrated tick at ``index`` or ``None``.
+
+        The position need not hold a sample; the clock calibration alone is
+        enough.  Retired positions still raise ``RetiredSample``.
+        """
+        valid_channel(channel)
+        if not _plain_int(index) or index < 0 or index > LAST_INDEX:
+            raise CaptureError('invalid sample index')
+        _check_not_retired(self._retired_lower, channel, index, 1)
+        mapping = self._clock_map(channel)
+        if mapping:
+            indices, ticks = mapping
+            pos = bisect_left(indices, index)
+            if pos < len(indices) and indices[pos] == index:
+                return ticks[pos]
+        return None
+
+    def _match_candidates(self, channel, start, count):
+        """Positions with both a stored byte and a calibrated tick, index order."""
+        end = start + count
+        rows = self.conn.execute('''
+            SELECT s.idx, c.tick, s.val
+            FROM sample AS s
+            JOIN clock_mapping AS c ON c.channel = s.channel AND c.idx = s.idx
+            WHERE s.channel=? AND s.idx>=? AND s.idx<?
+            ORDER BY s.idx''', (channel, start, end)).fetchall()
+        return tuple(rows)
+
+    def match(self, left, right, tolerance):
+        """Pair samples of two windows by calibrated clock tick.
+
+        ``left``/``right`` are ``(channel, start, count)`` triples on distinct
+        channels with windows of 1..4,096 positions; ``tolerance`` is the
+        maximum allowed absolute tick difference.  Only positions carrying both
+        a byte and a tick participate (quarantined bytes included).  The result
+        maximizes pair count first and total absolute tick distance second, and
+        is ordered by the left index.
+        """
+        if type(left) is not tuple or type(right) is not tuple or len(left) != 3 or len(right) != 3:
+            raise CaptureError('match windows must be (channel, start, count) triples')
+        left_channel, left_start, left_count = left
+        right_channel, right_start, right_count = right
+        valid_channel(left_channel)
+        valid_channel(right_channel)
+        if left_channel == right_channel:
+            raise CaptureError('match requires two distinct channels')
+        _match_bounds(left_start, left_count)
+        _match_bounds(right_start, right_count)
+        if not _plain_int(tolerance) or tolerance < 0 or tolerance > MAX_TICK:
+            raise CaptureError('tolerance must be between 0 and 2**63-1')
+        _check_not_retired(self._retired_lower, left_channel, left_start, left_count)
+        _check_not_retired(self._retired_lower, right_channel, right_start, right_count)
+        left_candidates = self._match_candidates(left_channel, left_start, left_count)
+        right_candidates = self._match_candidates(right_channel, right_start, right_count)
+        return _optimal_matching(left_candidates, right_candidates, tolerance)
 
 
 class Editor:
@@ -593,6 +975,57 @@ class Capture:
         valid_channel(channel)
         bounds(start, count)
         return ReviewView(self, channel, start, count)
+
+    def set_clock(self, channel, segments, *, checkpoint=None):
+        """Replace the whole clock calibration of one channel.
+
+        ``segments`` is a 1..64 item list/tuple of
+        ``(start, count, tick, period)`` tuples; validation runs before any
+        write, so an illegal payload leaves the previous calibration untouched.
+        The replacement (segments plus the expanded index->tick mapping) is
+        committed atomically and survives reopening.  When given,
+        ``checkpoint('clock_committed')`` runs after the commit is durable and
+        before this call returns.  Returns ``None``.
+        """
+        valid_channel(channel)
+        spec = _validate_clock_segments(segments)
+        if checkpoint is not None and not callable(checkpoint):
+            raise CaptureError('checkpoint must be callable')
+        conn = self._connect_with_state()
+        try:
+            try:
+                conn.execute('BEGIN IMMEDIATE')
+                # Whole-channel replacement in a single transaction.
+                conn.execute('DELETE FROM clock_segment WHERE channel=?',
+                             (channel,))
+                conn.execute('DELETE FROM clock_mapping WHERE channel=?',
+                             (channel,))
+                conn.executemany(
+                    'INSERT INTO clock_segment VALUES (?, ?, ?, ?, ?, ?)',
+                    ((channel, seg, start, count, tick, period)
+                     for seg, (start, count, tick, period) in enumerate(spec)))
+
+                def mapping_rows():
+                    for start, count, tick, period in spec:
+                        for offset in range(count):
+                            yield (channel, start + offset,
+                                   tick + offset * period)
+
+                # Stream the expanded mapping instead of materializing every
+                # calibrated position in a Python list.
+                conn.executemany(
+                    'INSERT INTO clock_mapping VALUES (?, ?, ?)', mapping_rows())
+                conn.commit()
+            except BaseException:
+                safe_rollback(conn)
+                raise
+            # Durable now; the callback can terminate this process while the
+            # calibration already survives a reopen.
+            if checkpoint is not None:
+                checkpoint('clock_committed')
+        finally:
+            conn.close()
+        return None
 
     # ------------------------------------------------------------------
     # Archiving, retirement and space reclamation

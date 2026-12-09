@@ -60,6 +60,38 @@ After retirement, read sessions already open keep their original viewpoint. Newl
 
 `reclaim()` returns the retired data's on-line disk space to the filesystem once every original read session in the process has closed (it raises `CaptureError` otherwise). It rewrites the database in place, so the path and inode stay valid and idle connections keep working; it is safe to rerun. `checkpoint('reclaimed')` fires after the space has been handed back and before the call returns, and a capture write can still finish while the callback is paused. Killing the process there survives reopen: current samples, quarantine and lower bounds remain usable and the reclaim can simply be redone. The store always reopens from its original path.
 
+## Dual-channel clock calibration and sample matching
+
+Each channel can carry its own clock calibration mapping stored sample indices to a unified clock tick. The calibration is durable, independent of whether a position actually holds a sample, and is frozen per read session.
+
+```python
+store.set_clock(channel, segments, *, checkpoint=None)   # None; whole-channel replace
+```
+
+`segments` is a list/tuple of one to 64 `(start, count, tick, period)` tuples. `tick` is the unified-clock tick of the first position (a non-negative integer) and `period` the positive integer tick difference between adjacent positions; the last position's tick must not exceed 2⁶³−1. Segments must be index-sorted and non-overlapping, and the ticks of every calibrated position in index order must be strictly increasing (uncalibrated gaps between segments are allowed). Every illegal payload raises `CaptureError` before any write, so the previous calibration stays intact. The replacement commits atomically and survives reopening. `checkpoint('clock_committed')` fires once the new calibration is durable but before the call returns, so a process force-killed there leaves the committed calibration in place.
+
+Original read sessions expose two more readers:
+
+```python
+with store.session() as view:
+    view.clock_at(channel, index)          # tick at one position, or None
+    view.match((left_channel, start, count),
+               (right_channel, start, count), tolerance)
+```
+
+`clock_at` answers from the calibration alone, even where no sample was captured, and still raises `RetiredSample` for a retired position. `match` takes two distinct channels, each a 1..4,096-position window, plus a non-negative absolute-tick-difference `tolerance` (up to 2⁶³−1). Only positions that carry both a stored byte and a calibrated tick participate; quarantined bytes are used for drift analysis like any other raw value. Every position joins at most one pair, both sides stay strictly index-increasing, and each pair's tick difference stays within the tolerance. The result first maximizes the pair count and then minimizes the sum of absolute tick differences (any optimum is acceptable on a remaining tie), returning a tuple ordered by left index of `(left_index, right_index, left_tick, right_tick, left_value, right_value)`, or `()` when nothing pairs. The clock and samples a session sees are fixed at entry, so backfills and recalibrations from other processes never change an open session's pairing.
+
+## Clock/match acceptance scenario
+
+`acceptance_clock.py` reproduces the end-to-end behavior: an initial two-pair match over ten missing samples, a fresh session that re-pairs after the holes are backfilled while an already-open session keeps its original pairs, a separate calibration process killed at the durable `clock_committed` checkpoint whose new clock is then used after reopen (the original session still using its entry clock), and the 3,072-position window producing 1,536 pairs with total tick distance 4,608 at both tolerance 4 and 128. Each large `match` call's Python heap peak, measured with `tracemalloc` across the full call including its result, stays at or below 3 MiB (the observed peaks are about 0.8–1.7 MiB).
+
+```sh
+python3 -B acceptance_clock.py                 # fresh workspace under /tmp
+python3 -B acceptance_clock.py /path/to/dir    # use an explicit empty local directory
+```
+
+The focused regression suite is `test_clock_match.py` (also collected by `python3 -B -m unittest -v`).
+
 ## Retirement acceptance scenario
 
 `acceptance_retire.py` reproduces the end-to-end retirement acceptance: eight channels of 65,536 samples with the first position of one channel missing, an archive of the first 57,344 positions, backfilling the hole so the earlier archive fails retirement as a whole, then a fresh archive that retires the prefixes. A separate long-lived read process keeps its pre-retirement viewpoint while a maintenance process is killed at the `retired` pause; a live write still completes and a boundary-straddling late packet is rejected. After reopen, a reclaim process is killed twice at the `reclaimed` pause; including deleted regular files still held open by related processes, the on-line directory's regular-file logical total stays at or below 40% of the pre-archive baseline (the observed result is about 12%), while the archive in the other directory remains independently readable.
