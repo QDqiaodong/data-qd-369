@@ -6,6 +6,12 @@ real gaps; quarantine is a separate trust state.  The forensic layer is
 bytes that were already quarantined) and gates ``release()`` against every
 quarantine event that touches the requested sub-interval.
 
+``Capture.compact_samples`` folds a legal window's row-per-sample bytes into
+packed extents (byte array plus presence bitmap) on the original path; reads,
+writes, correction, matching, archiving and retirement merge the packed and
+legacy stores transparently, and a checkpoint pause lets concurrent capture
+writes land without being lost.
+
 Prefixes can be archived to standalone files and retired from online storage.
 ``Capture.archive_prefix`` fixes a single read-point snapshot (raw samples,
 holes and quarantine bytes) into an independent SQLite archive; field copies
@@ -100,6 +106,21 @@ def ensure_schema(conn):
     conn.execute('''CREATE TABLE IF NOT EXISTS clock_mapping (
         channel TEXT NOT NULL, idx INTEGER NOT NULL, tick INTEGER NOT NULL,
         PRIMARY KEY(channel, idx)) WITHOUT ROWID''')
+    # Compact sample storage introduced by ``Capture.compact_samples``.  Each
+    # row is one packed extent: ``data`` holds one byte per index in
+    # [start, start+count) (zero is a real byte) and ``present`` is a
+    # LSB-first bitmap marking the indices that actually carry a sample, so
+    # real gaps stay distinguishable from stored zero bytes.  Extents are
+    # disjoint per channel; the legacy row-per-sample ``sample`` table keeps
+    # serving every index outside a compacted extent.  The table is created
+    # lazily so databases written by the original version open unchanged.
+    conn.execute('''CREATE TABLE IF NOT EXISTS sample_packed (
+        channel TEXT NOT NULL,
+        start INTEGER NOT NULL,
+        count INTEGER NOT NULL,
+        data BLOB NOT NULL,
+        present BLOB NOT NULL,
+        PRIMARY KEY(channel, start)) WITHOUT ROWID''')
 
 
 def safe_rollback(conn):
@@ -237,6 +258,186 @@ def _match_bounds(start, count):
     if not _plain_int(start) or not _plain_int(count) or start < 0 \
             or not 1 <= count <= MATCH_LIMIT or start + count > LAST_INDEX + 1:
         raise CaptureError('invalid match window')
+
+
+# ---------------------------------------------------------------------------
+# Packed (compacted) sample extents
+# ---------------------------------------------------------------------------
+
+def _packed_extents(conn, channel, start, end):
+    """Return packed extents of ``channel`` overlapping ``[start, end)``.
+
+    Each extent is ``(start, count, data_bytes, present_bitmap)``.  A database
+    that predates compaction (or a standalone archive) has no
+    ``sample_packed`` table; that is reported as "no compacted data" rather
+    than as an error so old libraries and archive readers keep working.
+    """
+    try:
+        return conn.execute('''
+            SELECT start, count, data, present FROM sample_packed
+            WHERE channel=? AND start < ? AND start + count > ?
+            ORDER BY start''', (channel, end, start)).fetchall()
+    except sqlite3.Error as exc:
+        if 'no such table: sample_packed' in str(exc).lower():
+            return []
+        raise
+
+
+def _bitmap_build(offsets, length):
+    """Build an LSB-first presence bitmap for the given relative offsets."""
+    bits = bytearray((length + 7) // 8)
+    for offset in offsets:
+        bits[offset >> 3] |= 1 << (offset & 7)
+    return bytes(bits)
+
+
+def _bitmap_slice(bits, lo, hi):
+    """Slice an LSB-first bitmap to source offsets ``[lo, hi)``."""
+    length = hi - lo
+    out = bytearray((length + 7) // 8)
+    for offset in range(lo, hi):
+        if bits[offset >> 3] & (1 << (offset & 7)):
+            rel = offset - lo
+            out[rel >> 3] |= 1 << (rel & 7)
+    return bytes(out)
+
+
+def _packed_rows(extent, start, end):
+    """Yield ``(index, value)`` for present samples of one extent in range."""
+    pstart, count, data, present = extent
+    pend = pstart + count
+    lo = max(start, pstart)
+    hi = min(end, pend)
+    for idx in range(lo, hi):
+        offset = idx - pstart
+        if present[offset >> 3] & (1 << (offset & 7)):
+            yield idx, data[offset]
+
+
+def _packed_present_count(extent, start, end):
+    """Count present positions of one extent inside ``[start, end)``."""
+    pstart, count, _data, present = extent
+    lo = max(start, pstart)
+    hi = min(end, pstart + count)
+    total = 0
+    for idx in range(lo, hi):
+        offset = idx - pstart
+        if present[offset >> 3] & (1 << (offset & 7)):
+            total += 1
+    return total
+
+
+def _merged_sample_rows(conn, channel, start, end):
+    """All present logical samples in ``[start, end)`` as ordered pairs.
+
+    Combines the legacy row-per-sample ``sample`` table with packed extents.
+    Committed states never store the same index in both places: compaction
+    migrates its window atomically and ``record`` routes covered indices to
+    the packed table.  The caller's transaction snapshot pins the answer.
+    """
+    rows = list(conn.execute('''
+        SELECT idx, val FROM sample
+        WHERE channel=? AND idx>=? AND idx<? ORDER BY idx''',
+        (channel, start, end)))
+    for extent in _packed_extents(conn, channel, start, end):
+        rows.extend(_packed_rows(extent, start, end))
+    if len(rows) > 1:
+        rows.sort(key=lambda item: item[0])
+    return rows
+
+
+def _apply_record_packed(conn, channel, start, data):
+    """Route a ``record`` payload onto packed extents covering its interval.
+
+    Returns ``(new_filled, covered_indices)``; ``covered_indices`` are the
+    absolute indices whose storage is the packed table (so the caller inserts
+    only the uncovered missing rows into the legacy table).  Conflict checking
+    against the merged logical view has already happened, but a differing
+    packed byte is defended here as well.
+    """
+    end = start + len(data)
+    new_filled = 0
+    covered = set()
+    for pstart, count, blob, bits in _packed_extents(conn, channel, start, end):
+        pend = pstart + count
+        lo = max(start, pstart)
+        hi = min(end, pend)
+        covered.update(range(lo, hi))
+        buf = bytearray(blob)
+        bitmap = bytearray(bits)
+        changed = False
+        for idx in range(lo, hi):
+            offset = idx - pstart
+            value = data[idx - start]
+            mask = 1 << (offset & 7)
+            if bitmap[offset >> 3] & mask:
+                if buf[offset] != value:
+                    raise SampleConflict(idx)
+            else:
+                # A real gap inside a packed extent: store the byte and mark
+                # the position present without touching neighbouring bytes.
+                buf[offset] = value
+                bitmap[offset >> 3] |= mask
+                changed = True
+                new_filled += 1
+        if changed:
+            conn.execute('''
+                UPDATE sample_packed SET data=?, present=?
+                WHERE channel=? AND start=?''',
+                (bytes(buf), bytes(bitmap), channel, pstart))
+    return new_filled, covered
+
+
+def _apply_correct_packed(conn, channel, start, data):
+    """Replace raw bytes at packed positions covered by a correction."""
+    end = start + len(data)
+    covered = set()
+    for pstart, count, blob, _bits in _packed_extents(conn, channel, start, end):
+        pend = pstart + count
+        lo = max(start, pstart)
+        hi = min(end, pend)
+        covered.update(range(lo, hi))
+        buf = bytearray(blob)
+        for idx in range(lo, hi):
+            buf[idx - pstart] = data[idx - start]
+        conn.execute('''
+            UPDATE sample_packed SET data=?
+            WHERE channel=? AND start=?''',
+            (bytes(buf), channel, pstart))
+    return covered
+
+
+def _remove_packed_range(conn, channel, lo_idx, hi_idx):
+    """Delete logical indices ``[lo_idx, hi_idx)`` from packed storage.
+
+    Overlapping extents are removed wholesale or split into the surviving
+    left/right pieces, preserving every byte and presence bit outside the
+    removed range.  Runs inside the caller's write transaction.
+    """
+    for pstart, count, blob, bits in _packed_extents(conn, channel, lo_idx, hi_idx):
+        pend = pstart + count
+        rlo = max(pstart, lo_idx)
+        rhi = min(pend, hi_idx)
+        conn.execute(
+            'DELETE FROM sample_packed WHERE channel=? AND start=?',
+            (channel, pstart))
+        if pstart < rlo:
+            new_count = rlo - pstart
+            conn.execute('''
+                INSERT INTO sample_packed
+                    (channel, start, count, data, present)
+                VALUES (?, ?, ?, ?, ?)''',
+                (channel, pstart, new_count, blob[:new_count],
+                 _bitmap_slice(bits, 0, new_count)))
+        if rhi < pend:
+            source_offset = rhi - pstart
+            new_count = pend - rhi
+            conn.execute('''
+                INSERT INTO sample_packed
+                    (channel, start, count, data, present)
+                VALUES (?, ?, ?, ?, ?)''',
+                (channel, rhi, new_count, blob[source_offset:source_offset + new_count],
+                 _bitmap_slice(bits, source_offset, count)))
 
 
 # A matching is an ordered chain over the feasible edges of a bipartite graph
@@ -562,9 +763,10 @@ class Reader:
         bounds(start, count)
         _check_not_retired(self._retired_lower, channel, start, count)
         end = start + count
-        rows = self.conn.execute('''
-            SELECT idx, val FROM sample WHERE channel=? AND idx>=? AND idx<? ORDER BY idx
-            ''', (channel, start, end))
+        # Merged legacy rows + packed extents, all from this session's pinned
+        # snapshot (a session opened before a compaction still sees its old
+        # sample rows and an empty packed view).
+        rows = _merged_sample_rows(self.conn, channel, start, end)
         holes, runs = [], []
         cursor = run_start = start
         series = bytearray()
@@ -616,15 +818,24 @@ class Reader:
         return None
 
     def _match_candidates(self, channel, start, count):
-        """Positions with both a stored byte and a calibrated tick, index order."""
+        """Positions with both a stored byte and a calibrated tick, index order.
+
+        Uses the merged sample view (legacy rows plus packed extents) joined to
+        this session's pinned clock mapping; quarantined bytes are stored
+        bytes like any other.
+        """
         end = start + count
-        rows = self.conn.execute('''
-            SELECT s.idx, c.tick, s.val
-            FROM sample AS s
-            JOIN clock_mapping AS c ON c.channel = s.channel AND c.idx = s.idx
-            WHERE s.channel=? AND s.idx>=? AND s.idx<?
-            ORDER BY s.idx''', (channel, start, end)).fetchall()
-        return tuple(rows)
+        rows = _merged_sample_rows(self.conn, channel, start, end)
+        mapping = self._clock_map(channel)
+        if not mapping or not rows:
+            return ()
+        indices, ticks = mapping
+        candidates = []
+        for idx, value in rows:
+            pos = bisect_left(indices, idx)
+            if pos < len(indices) and indices[pos] == idx:
+                candidates.append((idx, ticks[pos], value))
+        return tuple(candidates)
 
     def match(self, left, right, tolerance):
         """Pair samples of two windows by calibrated clock tick.
@@ -666,15 +877,28 @@ class Editor:
             raise CaptureError('samples must be bytes')
         bounds(start, len(data))
         _check_not_retired(self._retired_lower, channel, start, len(data))
-        existing = dict(self.conn.execute('''
-            SELECT idx, val FROM sample WHERE channel=? AND idx>=? AND idx<?
-            ''', (channel, start, start + len(data))))
-        for idx, value in existing.items():
-            if data[idx - start] != value:
+        end = start + len(data)
+        conn = self.conn
+        # One merged view of legacy rows and packed extents gives the exact
+        # overlap contract: a stored zero is an existing value, a bitmap gap
+        # is missing, and the first differing index is reported.
+        existing = dict(_merged_sample_rows(conn, channel, start, end))
+        for offset, value in enumerate(data):
+            idx = start + offset
+            if idx in existing and existing[idx] != value:
                 raise SampleConflict(idx)
-        self.conn.executemany('INSERT INTO sample VALUES (?,?,?)',
-                             ((channel, idx, value) for idx, value in enumerate(data, start) if idx not in existing))
-        return len(data) - len(existing)
+        # Packed positions (including real gaps inside a compacted extent) are
+        # updated in place; only indices outside every extent become rows.
+        packed_new, packed_covered = _apply_record_packed(
+            conn, channel, start, data)
+        inserts = [
+            (channel, idx, data[idx - start])
+            for idx in range(start, end)
+            if idx not in packed_covered and idx not in existing
+        ]
+        if inserts:
+            conn.executemany('INSERT INTO sample VALUES (?,?,?)', inserts)
+        return packed_new + len(inserts)
 
 
 class ReviewView:
@@ -886,6 +1110,107 @@ class Capture:
     def holes(self, channel, start, count):
         return self.window(channel, start, count).holes
 
+    def compact_samples(self, channel, start, count, *, checkpoint=None):
+        """Compact one legal window of one channel into packed extents.
+
+        The channel and interval use exactly the ``window`` validation and the
+        current retirement boundary.  On success every logical sample value,
+        real gap, quarantine marker and clock mapping is unchanged: the
+        window's row-per-sample bytes are folded into a compact
+        ``sample_packed`` extent (one byte per index plus a presence bitmap),
+        the legacy rows for the merged span are removed, and both changes
+        commit atomically.  Returns ``None``.
+
+        ``checkpoint('prepared')`` is called after the window's original
+        samples and gaps have been acquired and before the conversion commits
+        anything.  No write transaction or connection is held across the
+        callback, so it may block indefinitely while another process finishes
+        an ordinary ``session(write=True)`` capture (even one filling a gap in
+        the prepared window).  When the callback returns the final phase takes
+        the write lock and re-reads the current committed window, so writes
+        that landed at the pause are folded into the packed result.  A
+        force-kill at the pause leaves the previous layout fully usable; the
+        same window can simply be compacted again.
+        """
+        valid_channel(channel)
+        bounds(start, count)
+        if checkpoint is not None and not callable(checkpoint):
+            raise CaptureError('checkpoint must be callable')
+        key = self._key
+        with _maintenance_lock(key):
+            # Phase 1: acquire the window as it is right now in a short read
+            # transaction.  The resulting Window materialises the original
+            # bytes and the real gaps; the connection is closed (ending the
+            # snapshot) before the callback so the pause holds no locks.
+            prep = self._connect_with_state()
+            try:
+                prep.execute('BEGIN')
+                try:
+                    retired = _load_retired(prep, key)
+                    _check_not_retired(retired, channel, start, count)
+                    Reader(prep, retired).window(channel, start, count)
+                except BaseException:
+                    safe_rollback(prep)
+                    raise
+                else:
+                    prep.commit()
+            finally:
+                prep.close()
+
+            if checkpoint is not None:
+                checkpoint('prepared')
+
+            # Phase 2: serialise with every other writer through BEGIN
+            # IMMEDIATE and convert the CURRENT committed state.  Re-reading
+            # inside the write transaction makes the conversion linearisable
+            # with capture writes that completed during the prepared pause.
+            conn = self._connect_with_state()
+            try:
+                conn.execute('BEGIN IMMEDIATE')
+                try:
+                    retired = _load_retired(conn, key)
+                    _check_not_retired(retired, channel, start, count)
+                    end = start + count
+                    extents = _packed_extents(conn, channel, start, end)
+                    # Merge the requested window with any existing packed
+                    # extents it overlaps (including partial overlaps), so
+                    # repeated and overlapping compactions stay one coherent
+                    # packed span.
+                    mstart, mend = start, end
+                    for pstart, pcnt, _blob, _bits in extents:
+                        mstart = min(mstart, pstart)
+                        mend = max(mend, pstart + pcnt)
+                    rows = _merged_sample_rows(conn, channel, mstart, mend)
+                    values = dict(rows)
+                    span = mend - mstart
+                    # Absent positions carry a placeholder byte; the bitmap is
+                    # the authoritative presence information, so a stored zero
+                    # is never confused with a gap.
+                    data = bytes(values.get(mstart + offset, 0)
+                                 for offset in range(span))
+                    present = _bitmap_build(
+                        (idx - mstart for idx in values), span)
+                    for pstart, _pcnt, _blob, _bits in extents:
+                        conn.execute(
+                            'DELETE FROM sample_packed WHERE channel=? AND start=?',
+                            (channel, pstart))
+                    conn.execute('''
+                        DELETE FROM sample
+                        WHERE channel=? AND idx>=? AND idx<?''',
+                        (channel, mstart, mend))
+                    conn.execute('''
+                        INSERT INTO sample_packed
+                            (channel, start, count, data, present)
+                        VALUES (?, ?, ?, ?, ?)''',
+                        (channel, mstart, span, data, bytes(present)))
+                    conn.commit()
+                except BaseException:
+                    safe_rollback(conn)
+                    raise
+            finally:
+                conn.close()
+        return None
+
     def quarantine(self, channel, start, count):
         """Mark every sample in ``[start, start+count)`` as untrusted.
 
@@ -904,6 +1229,8 @@ class Capture:
                 SELECT COUNT(*) FROM sample
                 WHERE channel=? AND idx>=? AND idx<?
                 ''', (channel, start, end)).fetchone()[0]
+            for extent in _packed_extents(conn, channel, start, end):
+                present += _packed_present_count(extent, start, end)
             if present != count:
                 raise CaptureError('quarantine requires every sample in the interval')
             quarantined = conn.execute('''
@@ -951,9 +1278,13 @@ class Capture:
                 ''', (channel, start, end)).fetchone()[0]
             if quarantined != count:
                 raise CaptureError('correct requires every covered position to be quarantined')
+            # Replace the bytes wherever they live.  The row-table UPDATE is a
+            # no-op for indices migrated into packed extents; the packed
+            # helper rewrites those blob bytes (and keeps presence bits).
             conn.executemany(
                 'UPDATE sample SET val=? WHERE channel=? AND idx=?',
                 ((value, channel, idx) for idx, value in enumerate(data, start)))
+            _apply_correct_packed(conn, channel, start, data)
             conn.execute('''
                 DELETE FROM quarantine
                 WHERE channel=? AND idx>=? AND idx<?
@@ -1106,6 +1437,19 @@ class Capture:
                             SELECT channel, idx, val FROM main.sample
                             WHERE channel=? AND idx>=? AND idx<?''',
                                      (channel, lower, upper))
+                        # Compacted extents are expanded back into the
+                        # archive's original row-per-sample format so an
+                        # archive is byte-identical to a pre-compaction dump
+                        # and stays readable by the standalone archive reader.
+                        packed_rows = []
+                        for extent in _packed_extents(conn, channel, lower, upper):
+                            packed_rows.extend(
+                                (channel, idx, value)
+                                for idx, value in _packed_rows(extent, lower, upper))
+                        if packed_rows:
+                            conn.executemany(
+                                'INSERT INTO archive.sample VALUES (?,?,?)',
+                                packed_rows)
                         conn.execute('''
                             INSERT INTO archive.quarantine
                             SELECT channel, idx FROM main.quarantine
@@ -1217,9 +1561,13 @@ class Capture:
                                     (channel, upper))
                                 # Remove the retired bytes and markers in the
                                 # same atomic commit as the new lower bounds.
+                                # This covers both the row table and compacted
+                                # extents (which may cross the boundary and are
+                                # trimmed to their surviving tail).
                                 conn.execute(
                                     'DELETE FROM sample WHERE channel=? '
                                     'AND idx>=? AND idx<?', (channel, lower, upper))
+                                _remove_packed_range(conn, channel, lower, upper)
                                 conn.execute(
                                     'DELETE FROM quarantine WHERE channel=? '
                                     'AND idx>=? AND idx<?', (channel, lower, upper))
@@ -1254,13 +1602,34 @@ class Capture:
 
     @staticmethod
     def _verify_archive_match(conn, prefixes):
-        """Compare archived prefixes with current online bytes and quarantine."""
+        """Compare archived prefixes with current online bytes and quarantine.
+
+        Online bytes are the merged logical view of the legacy ``sample``
+        table and compacted ``sample_packed`` extents; a temp table presents
+        that union as rows so the archive's original row format joins exactly
+        as it did before compaction.
+        """
+        conn.execute('''CREATE TEMP TABLE IF NOT EXISTS _compact_logical_sample (
+            channel TEXT NOT NULL, idx INTEGER NOT NULL, val INTEGER NOT NULL,
+            PRIMARY KEY(channel, idx)) WITHOUT ROWID''')
+        conn.execute('DELETE FROM temp._compact_logical_sample')
+        for channel, lower, upper in prefixes:
+            conn.execute('''
+                INSERT INTO temp._compact_logical_sample(channel, idx, val)
+                SELECT channel, idx, val FROM main.sample
+                WHERE channel=? AND idx>=? AND idx<?''',
+                (channel, lower, upper))
+            for extent in _packed_extents(conn, channel, lower, upper):
+                conn.executemany(
+                    'INSERT INTO temp._compact_logical_sample VALUES (?,?,?)',
+                    ((channel, idx, value)
+                     for idx, value in _packed_rows(extent, lower, upper)))
         for channel, lower, upper in prefixes:
             # COALESCE the joined key so a row present on only one side is not
             # dropped by the range/channel predicates.
             sample_diff = conn.execute('''
                 SELECT COALESCE(a.idx, m.idx) FROM archive.sample AS a
-                FULL OUTER JOIN main.sample AS m
+                FULL OUTER JOIN temp._compact_logical_sample AS m
                   ON m.channel = a.channel AND m.idx = a.idx
                 WHERE COALESCE(a.channel, m.channel) = ?
                   AND COALESCE(a.idx, m.idx) >= ?

@@ -11,6 +11,29 @@ python3 -B demo.py
 
 The demo prints missing interval `[102,104)`, fills two samples to get `ABCDEF`, and rejects a conflicting repeat at index 103.
 
+## In-place window compaction
+
+A long-lived recorder keeps receiving late packets, so a library built from one row per sample is much larger than its 8-bit payload (8 channels × 65,536 bytes is 512 KiB of samples but about 8 MiB of SQLite rows). `Capture.compact_samples` compresses one legal window on the original database path while capture keeps running:
+
+```python
+store.compact_samples(channel, start, count, *, checkpoint=None)  # None
+```
+
+Channel and interval validation are exactly `window`'s (`valid_channel` + `bounds`, count ≤ 65,536) and a request touching a retired prefix raises `RetiredSample` at the first retired index. The window's bytes are folded atomically into a packed `sample_packed` extent — one byte per index plus an LSB-first presence bitmap, so a stored zero stays a real byte and a late gap stays a gap — and the migrated rows are removed from the legacy `sample` table in the same commit. Repeated or overlapping compactions merge into one coherent extent. Old databases written by the original schema open directly; the packed table is created lazily.
+
+Compaction changes no logical value, hole, quarantine marker or clock mapping, and every existing entry point stays on the same contract across the converted range: `window`/`holes` merge legacy rows and packed extents, `session(write=True).record` checks overlaps against the merged view and routes fills into the extent bitmap (a same-value resend returns `0`; a differing overlap raises `SampleConflict` at the exact index and rolls the batch back; the return counts only newly filled bytes), `quarantine`/`correct` count and rewrite packed positions, `set_clock`/`match` join packed samples to the frozen clock, `archive_prefix` expands extents back into the original row-format archive byte for byte, and `retire_prefix` verifies against the merged view and trims extents crossing the retirement boundary.
+
+Read sessions opened before a compaction keep their entry-time WAL snapshot (their `window()` still reports the original runs and gaps); sessions opened afterwards see the committed compacted state. The checkpoint is called with `"prepared"` only after the window's original samples and current gaps have been acquired and before the conversion commits anything; no write transaction or connection is held across the callback, so it may block indefinitely while another process completes an ordinary `session(write=True)` capture — even one filling a gap inside the prepared window. On release the final phase takes `BEGIN IMMEDIATE`, re-reads the current committed window and folds those pause-time writes into the extent. A process force-killed at the pause (or anywhere before the atomic commit) leaves the previous layout usable on the original path, with all committed capture writes intact, and the same window can be compacted again.
+
+After compaction, `reclaim()` still rewrites the database in place once every original read session in the process has closed, returning the freed row pages to the filesystem. The disk acceptance compacts eight `waveform_input_00`..`07` channels over `[0,65536)` after 49,152 preloaded samples, fills the remaining 16,384 by ordinary capture, calls `reclaim()`, reads all 65,536 bytes per channel back, and measures the on-line directory's regular-file logical total (database, WAL and auxiliaries) at about 0.6 MiB, under the 2 MiB limit, with every persistent file inside that directory.
+
+```sh
+python3 -B acceptance_compact.py                 # fresh workspace under /tmp
+python3 -B acceptance_compact.py /path/to/dir     # use an explicit empty local directory
+```
+
+The focused regression suite is `test_compact_samples.py` (also collected by `python3 -B -m unittest -v`); it includes the SIGKILL-at-`prepared` plus independent backfill process, the conflict/suffix sequence, snapshot and threading checks, and the quarantine/clock/archive/retire compatibility fixture.
+
 ## Quarantine, correction and review delivery
 
 A segment judged to use the wrong calibration is quarantined by exact index range and later corrected at the same indices. Quarantine state is separate from the raw sample table: the original `window()`/`holes()` and long-lived read sessions keep reporting the stored bytes and the real gaps, so forensic reads never rewrite history.
