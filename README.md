@@ -105,6 +105,41 @@ After retirement, read sessions already open keep their original viewpoint. Newl
 
 `reclaim()` returns the retired data's on-line disk space to the filesystem once every original read session in the process has closed (it raises `CaptureError` otherwise). It rewrites the database in place, so the path and inode stay valid and idle connections keep working; it is safe to rerun. `checkpoint('reclaimed')` fires after the space has been handed back and before the call returns, and a capture write can still finish while the callback is paused. Killing the process there survives reopen: current samples, quarantine and lower bounds remain usable and the reclaim can simply be redone. The store always reopens from its original path.
 
+## Retained analysis sessions and handoff
+
+A forensic analyst reviews dozens of waveforms at once, so a single `Capture.session()` may stay open for a few hours. A retained session declares exactly the windows it needs, freezes them at entry, and then stops pinning the library's WAL — letting a capture machine keep confirming late packets while the analyst stays on screen.
+
+```python
+with store.session(retain=[(channel, start, count), ...]) as view:   # 1..32 windows
+    view.window(...), view.clock_at(...), view.match(...)
+    view.handoff(checkpoint=None)                                 # None; repeatable
+```
+
+`retain` is a keyword-only alternative to `write=False`; it accepts 1 to 32 `(channel, start, count)` triples with exactly `window()`'s parameter rules (`valid_channel` + `bounds`, count ≤ 65,536), and windows of the same channel must not overlap. At most one retained session may be open per database path at a time. Entering it fixes one read point. Its `window()`, `clock_at()` and `match()` accept only queries whose whole range falls inside a declared window (each sub-window of a declared window is legal), and raise `CaptureError` otherwise; retirement and packed damage are reported by the same rules as at the entry point. A true stored zero stays a reading, and real gaps stay gaps.
+
+Each retained session materializes only its declared windows, stores them in one file-backed SQLite *analysis workspace* next to the library (never in Python memory), and closes its library snapshot connection once that copy is complete. It therefore no longer pins the WAL. `view.handoff(checkpoint=None)` returns `None` (repeatable) and drops the session's claim on `reclaim()`, after which the original object still serves the entry bytes, true gaps, ticks and retirement boundary on its first read of any declared window or position. `reclaim()` refuses while a retained session exists that has not handed off, but succeeds with a handed-off one even though it stays open; the analysis workspace is released only when the retained session closes, and a closed session cannot be used again.
+
+`checkpoint('handoff_pending')` pauses a handoff before the claim is dropped, so a separate process's budgeted backfill can confirm while it pauses. If the callback raises, the exception propagates and the old session keeps reading and can retry the handoff.
+
+## WAL-limited backfill
+
+The capture machine confirms late packets one at a time within an explicit WAL budget:
+
+```python
+store.record_limited(channel, start, data, *, wal_limit)   # newly filled byte count
+```
+
+`wal_limit` is an integer number of bytes between 128 KiB and 16 MiB. Parameter, conflict and retirement validation, and the resulting samples, are exactly `record()`'s; success is durably committed to the original library and returns the number of newly filled bytes. At no point may the commit grow the WAL file's logical length past the budget. When the packet does not fit, `WalSpaceError` (a `CaptureError` subclass) is raised, the whole packet is rolled back with no sample left behind, and every earlier confirmation stays valid. If the WAL is already over the limit at entry the packet is refused without growing it. A refused packet may be resent unchanged, and a packet that fits is never refused merely because a retained analysis session is open. Ordinary unlimited `record()` remains available, and its WAL growth is never retroactively charged to already-confirmed limited packets.
+
+The acceptance script `acceptance_retain.py` reproduces the end-to-end behavior with incompressible samples: 32 channels each declaring one 65,536-position compacted window plus 12 channels of 65,536 uncompressed library samples that are not declared, a separate analysis process whose Python heap peak grows by about 0.3 MiB (< 768 KiB) and RSS by about 0.5 MiB (< 6 MiB) from entry to handoff, and one shared local directory whose regular-file logical total (including held deleted files) rises by about 2.3 MiB (< 3 MiB). It backfills a declared gap and recalibrates another position before handoff, holds an extra old read session so a budgeted packet is refused whole and remains absent, then closes that session and lets `reclaim()` empty the WAL while the handed-off analyst stays open — after which the same packet with the same budget succeeds and reopens from the original path. The analyst's first read still shows the original gap, the original true zero and the original calibration, while the current read session shows the confirmed backfill and new calibration.
+
+```sh
+python3 -B acceptance_retain.py                 # fresh workspace under /tmp
+python3 -B acceptance_retain.py /path/to/dir     # use an explicit empty local directory
+```
+
+The focused regression suite is `test_retain_handoff.py` (also collected by `python3 -B -m unittest -v`).
+
 ## Dual-channel clock calibration and sample matching
 
 Each channel can carry its own clock calibration mapping stored sample indices to a unified clock tick. The calibration is durable, independent of whether a position actually holds a sample, and is frozen per read session.

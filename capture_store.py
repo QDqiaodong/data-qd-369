@@ -31,6 +31,7 @@ from bisect import bisect_left, bisect_right
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+import os
 import sqlite3
 import threading
 
@@ -40,6 +41,11 @@ MAX_TICK = (1 << 63) - 1
 MAX_REVIEW_VIEWS = 2
 MAX_CLOCK_SEGMENTS = 64
 MATCH_LIMIT = 4096
+MAX_RETAIN_WINDOWS = 32
+# ``record_limited`` accepts a WAL byte budget from 128 KiB through 16 MiB.
+WAL_LIMIT_MIN = 128 * 1024
+WAL_LIMIT_MAX = 16 * 1024 * 1024
+WAL_FRAME_OVERHEAD = 24
 ARCHIVE_MAGIC = 'sample-capture-archive/v1'
 MAX_ARCHIVE_CHANNELS = 8
 # Protection granularity: a protected window is judged one 512-position tile
@@ -82,6 +88,16 @@ class RetiredSample(CaptureError):
     def __init__(self, index):
         self.index = index
         super().__init__(f'sample index {index} has been retired')
+
+
+class WalSpaceError(CaptureError):
+    """A limited backfill cannot fit inside its WAL byte budget.
+
+    The whole packet is rolled back; previously confirmed samples are intact.
+    """
+
+    def __init__(self, message='not enough WAL space for this packet'):
+        super().__init__(message)
 
 
 @dataclass(frozen=True)
@@ -179,8 +195,256 @@ _ACTIVE_REVIEWS: dict[str, int] = {}
 # Open snapshot read sessions (``session()`` readers) per database.  Reclaim is
 # refused while any of them is still alive in this process.
 _READ_SESSIONS: dict[str, set[int]] = {}
+# Retained read sessions (``session(retain=windows)``), per database.  At most
+# one may be open per path; retained data is written by the first reader and
+# remembered by a token so every later reader on the same object sees it.
+_RETAINED_SESSIONS: dict[str, list] = {}
 # Maintenance serialization: at most one archive/retire/reclaim per database.
 _MAINTENANCE_LOCKS: dict[str, threading.Lock] = {}
+
+
+class _RetainedContext:
+    """Tracks one retained read session: windows, handoff and workspace."""
+
+    __slots__ = ('handed', 'workspace', 'reader')
+
+    def __init__(self):
+        self.handed = False
+        self.workspace = None
+        self.reader = None
+
+
+def _register_retained(key):
+    """Claim the single retained-session slot for ``key``.
+
+    Returns a fresh registrant token.  At most one retained session may exist
+    per database path in this process.
+    """
+    token = object()
+    with _STATE_LOCK:
+        current = _RETAINED_SESSIONS.get(key)
+        if current:
+            raise CaptureError(
+                'a retained read session is already open for this store')
+        _RETAINED_SESSIONS[key] = [_RetainedContext(), id(token)]
+    return token
+
+
+def _unregister_retained(key, token):
+    with _STATE_LOCK:
+        entry = _RETAINED_SESSIONS.get(key)
+        if entry is not None and entry[1] == id(token):
+            _RETAINED_SESSIONS.pop(key, None)
+
+
+def _retained_context(key):
+    """Return the live retained registrant for ``key`` or ``None``."""
+    with _STATE_LOCK:
+        entry = _RETAINED_SESSIONS.get(key)
+        if not entry:
+            return None
+        return entry[0]
+
+
+def _validate_retain_windows(windows):
+    """Validate ``session(retain=...)`` declarations; return cleaned windows.
+
+    Accepts 1..32 ``(channel, start, count)`` triples.  Channel, start and
+    count validation is exactly ``window``'s (``valid_channel`` + ``bounds``),
+    so each declared window is independently a legal window read.  Windows of
+    the same channel must not overlap.
+    """
+    if type(windows) not in (list, tuple) or not 1 <= len(windows) <= MAX_RETAIN_WINDOWS:
+        raise CaptureError(
+            f'retain must declare 1 to {MAX_RETAIN_WINDOWS} windows')
+    cleaned = []
+    for item in windows:
+        if type(item) is not tuple or len(item) != 3:
+            raise CaptureError('retain windows must be (channel, start, count) triples')
+        channel, start, count = item
+        valid_channel(channel)
+        bounds(start, count)
+        cleaned.append((channel, start, start + count))
+    per_channel = {}
+    for channel, start, end in cleaned:
+        per_channel.setdefault(channel, []).append((start, end))
+    for ranges in per_channel.values():
+        ranges.sort()
+        previous_end = None
+        for start, end in ranges:
+            if previous_end is not None and start < previous_end:
+                raise CaptureError(f'retain windows of {channel} overlap')
+            previous_end = end
+    return tuple((channel, start, end - start)
+                 for channel, start, end in cleaned)
+
+
+# ---------------------------------------------------------------------------
+# WAL byte budget helpers for ``record_limited``
+# ---------------------------------------------------------------------------
+
+# Conservative per-frame capacity for a b-tree leaf page holding cells; the
+# real page has a 64-byte header and 8-byte table-leaf header.  Reserving a
+# little less capacity makes the estimate an upper bound on frames.
+_LEAF_CAPACITY = 4000
+# A fixed allowance for schema, index and page-overflow frames that can
+# accompany a packet (table/index root pages, freelist and pointer pages).
+_WAL_SLACK_FRAMES = 10
+
+
+def _page_size(conn):
+    try:
+        return int(conn.execute('PRAGMA page_size').fetchone()[0])
+    except sqlite3.Error:
+        return 4096
+
+
+def _wal_length(path):
+    """Current logical length of the library's WAL file (0 if absent)."""
+    try:
+        return os.stat(str(path) + '-wal').st_size
+    except FileNotFoundError:
+        return 0
+    except OSError:
+        return 0
+
+
+def _checkpoint_wal(conn):
+    """Best-effort checkpoint that truncates the WAL when nothing pins it.
+
+    Truncation only succeeds once every read transaction that could see
+    earlier frames has ended.  A truncated WAL and a merely checkpointed one
+    both describe the same committed state, so the outcome is harmless either
+    way; ``record_limited`` measures the resulting file length afterwards.
+    """
+    try:
+        conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+    except sqlite3.Error:
+        pass
+
+
+def _varint_len(value):
+    length = 1
+    while value >= 0x80:
+        value >>= 7
+        length += 1
+    return length
+
+
+def _integer_serial_type(value):
+    """SQLite ``(serial type, payload bytes)`` for a stored integer."""
+    if value == 0:
+        return 8, 0
+    if value == 1:
+        return 9, 0
+    if -128 <= value <= 127:
+        return 1, 1
+    if -32768 <= value <= 32767:
+        return 2, 2
+    if -8388608 <= value <= 8388607:
+        return 3, 3
+    if -2147483648 <= value <= 2147483647:
+        return 4, 4
+    if -140737488355328 <= value <= 140737488355327:
+        return 5, 6
+    return 6, 8
+
+
+def _row_cell_bytes(channel, idx, value):
+    """Upper-approximate encoded size of one ``sample`` row's table cell.
+
+    The record header is one serial type per column plus its length prefix.  A
+    WITHOUT ROWID table stores records in index-leaf pages, so the cell is a
+    4-byte page pointer, the payload length and the serialized record; the
+    cell pointer in the page is charged separately by the caller's leaf
+    capacity factor.
+    """
+    header = 1 + (_varint_len(len(channel)) + _varint_len(idx)
+                  + _varint_len(value)) + 1
+    payload = (header + len(channel)
+               + _integer_serial_type(idx)[1]
+               + _integer_serial_type(value)[1])
+    return payload + 4
+
+
+def _packet_frame_bound(conn, channel, start, data, existing):
+    """Upper bound on the WAL frames one limited packet can append.
+
+    Frames are the unit of WAL growth.  A page rewritten several times by the
+    same transaction still has a single final image, so the bound is a
+    function of the pages the final committed state changes, not of the write
+    order.  The ``sample`` table (WITHOUT ROWID, index-b-tree) gains a cell per
+    newly filled unpacked index, packed into index-leaf pages; each touched
+    leaf plus its interior path costs one frame.  A packed extent that receives
+    a new byte rewrites its ``data``/``present`` blobs, whose pages are all
+    fresh final images, so counting them whole is exact.  The reserve also
+    covers every fixed bookkeeping frame (root/freelist/pointer pages).
+    """
+    page = _page_size(conn)
+    new_rows = 0
+    cell_total = 0
+    covered = set()
+    packed_pages = 0
+    for pstart, count, blob, bits in _packed_extents(
+            conn, channel, start, start + len(data)):
+        lo = max(start, pstart)
+        hi = min(start + len(data), pstart + count)
+        covered.update(range(lo, hi))
+        if hi > lo:
+            packed_pages += ((len(blob) + page - 1) // page
+                             + (len(bits) + page - 1) // page + 1)
+    for offset, value in enumerate(data):
+        idx = start + offset
+        if idx in existing or idx in covered:
+            continue
+        new_rows += 1
+        cell_total += _row_cell_bytes(channel, idx, value)
+    frames = packed_pages + _WAL_SLACK_FRAMES
+    if new_rows:
+        leaves = (cell_total + _LEAF_CAPACITY - 1) // _LEAF_CAPACITY
+        # A packet of at most 65,536 rows touches at most two b-tree levels
+        # above its leaf pages.
+        frames += leaves + 2
+    return frames
+
+
+def _packed_covered_indices(conn, channel, start, end):
+    """Absolute indices in ``[start, end)`` whose storage is a packed extent."""
+    covered = set()
+    for pstart, count, _blob, _bits in _packed_extents(conn, channel, start, end):
+        lo = max(start, pstart)
+        hi = min(end, pstart + count)
+        covered.update(range(lo, hi))
+    return covered
+
+
+def _count_new_limited(conn, channel, start, data, existing):
+    """Newly filled bytes of a just-committed limited packet.
+
+    Mirrors ``record``'s return value: a real gap filled inside a packed
+    extent counts one byte, and an unpacked index that was previously missing
+    counts one byte; an idempotent resend adds nothing.
+    """
+    filled = 0
+    covered = set()
+    for pstart, count, _blob, bits in _packed_extents(
+            conn, channel, start, start + len(data)):
+        lo = max(start, pstart)
+        hi = min(start + len(data), pstart + count)
+        covered.update(range(lo, hi))
+        for idx in range(lo, hi):
+            offset = idx - pstart
+            # ``existing`` is the entry-time merged view; a packed position
+            # absent there is a real gap this packet filled.
+            if not (bits[offset >> 3] & (1 << (offset & 7))) and \
+                    idx not in existing:
+                filled += 1
+    for offset in range(len(data)):
+        idx = start + offset
+        if idx in covered or idx in existing:
+            continue
+        filled += 1
+    return filled
 
 
 def _load_retired(conn, key):
@@ -199,6 +463,12 @@ def _check_not_retired(lower_bounds, channel, start, count):
     lower = lower_bounds.get(channel, 0)
     if start < lower:
         raise RetiredSample(start)
+
+
+def _check_retired_windows(windows, lower_bounds):
+    """Apply the retirement gate to every declared retained window."""
+    for channel, start, count in windows:
+        _check_not_retired(lower_bounds, channel, start, count)
 
 
 def _register_read_session(key):
@@ -970,6 +1240,155 @@ def _open_archive(destination):
         raise
 
 
+# ---------------------------------------------------------------------------
+# Retained read sessions: frozen declared windows and their handoff
+# ---------------------------------------------------------------------------
+#
+# A retained session materializes just its declared windows at entry and then
+# keeps them outside the database.  Its SQLite snapshot connection is closed
+# once the materialization is complete, so it never pins the WAL.  The frozen
+# content lives in one file-backed SQLite "workspace" inside the same local
+# directory as the library (never in Python memory), which keeps the analysis
+# process' heap flat and lets ``reclaim`` truncate the library's WAL while the
+# analyst is still on screen.  The workspace is opened with journaling disabled
+# so the retained data does not inflate the on-line WAL.
+
+# Positions copied per step while freezing a declared window.  Small batches
+# keep both the SQLite row list and the transient Python objects well under the
+# analysis process' heap budget (768 KiB across 32 declared windows).
+RETAIN_BATCH = 1024
+
+
+def _workspace_connect(path):
+    conn = sqlite3.connect(str(path), isolation_level=None, timeout=5)
+    conn.execute('PRAGMA journal_mode=OFF')
+    conn.execute('PRAGMA synchronous=OFF')
+    conn.execute('PRAGMA temp_store=FILE')
+    # Small pages keep a 32 x 65,536-position workspace compact: positions are
+    # packed one byte each rather than padded to 4 KiB page boundaries.
+    conn.execute('PRAGMA page_size=1024')
+    return conn
+
+
+def _workspace_create(path):
+    """Create a fresh workspace file and its frozen-content tables."""
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+    conn = _workspace_connect(path)
+    try:
+        # One byte per position: zero is a real reading like any other.  Real
+        # gaps are stored separately so an all-filled window costs exactly its
+        # bytes and no bitmap.
+        conn.execute('''CREATE TABLE frozen_window (
+            slot INTEGER PRIMARY KEY,
+            channel TEXT NOT NULL, start INTEGER NOT NULL, count INTEGER NOT NULL,
+            data BLOB NOT NULL) WITHOUT ROWID''')
+        conn.execute('''CREATE TABLE frozen_hole (
+            slot INTEGER NOT NULL, hole_start INTEGER NOT NULL, hole_end INTEGER NOT NULL,
+            PRIMARY KEY(slot, hole_start)) WITHOUT ROWID''')
+        # Calibration of the declared channels, kept as the registered
+        # segments (``start, count, tick, period``) so ticks are exact for
+        # any calibrated position without expanding the whole mapping.
+        conn.execute('''CREATE TABLE frozen_clock (
+            channel TEXT NOT NULL, seg INTEGER NOT NULL,
+            start INTEGER NOT NULL, count INTEGER NOT NULL,
+            tick INTEGER NOT NULL, period INTEGER NOT NULL,
+            PRIMARY KEY(channel, seg)) WITHOUT ROWID''')
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
+def _runs_and_holes(data, start, count, holes):
+    """Return ``(runs, holes)`` for a frozen window, in window coordinates.
+
+    ``data`` is the window's byte run (offset ``0`` is ``start``); ``holes``
+    are absolute ``(lo, hi)`` pairs, possibly overlapping the window.  A run is
+    a maximal contiguous span of positions absent from every hole; a hole is
+    reported clipped to the window.
+    """
+    end = start + count
+    gaps = sorted((max(start, lo), min(end, hi))
+                  for lo, hi in holes if max(start, lo) < min(end, hi))
+    runs = []
+    reported = []
+    pos = start
+    for gap_lo, gap_hi in gaps:
+        # Merge gaps that touch or overlap the last reported gap.
+        if reported and gap_lo <= reported[-1][1]:
+            if gap_hi > reported[-1][1]:
+                reported[-1] = (reported[-1][0], gap_hi)
+                pos = gap_hi
+            continue
+        if gap_lo > pos:
+            runs.append((pos, bytes(data[pos - start:gap_lo - start])))
+        reported.append((gap_lo, gap_hi))
+        pos = gap_hi
+    if pos < end:
+        runs.append((pos, bytes(data[pos - start:end - start])))
+    return runs, reported
+
+
+def _rematerialize_windows(workspace, conn, windows, retired_lower):
+    """Copy the declared windows out of ``conn``'s snapshot into ``workspace``.
+
+    A present position stores its byte; every position is present unless it is
+    listed as a real gap.  The rows of a large merged extent are memory-heavy
+    to materialize at once, so the walk is bounded to ``RETAIN_BATCH``
+    positions at a time.
+    """
+    for slot, (channel, start, count) in enumerate(windows):
+        _check_not_retired(retired_lower, channel, start, count)
+        _assert_packed_healthy(conn, channel, start, start + count)
+        data = bytearray(count)
+        present = bytearray(count)
+        step = 0
+        while step < count:
+            chunk_end = min(count, step + RETAIN_BATCH)
+            chunk_lo = start + step
+            chunk_hi = start + chunk_end
+            for idx, value in _merged_sample_rows(conn, channel, chunk_lo, chunk_hi):
+                offset = idx - start
+                data[offset] = value
+                present[offset] = 1
+            step = chunk_end
+        workspace.execute(
+            'INSERT INTO frozen_window VALUES (?,?,?,?,?)',
+            (slot, channel, start, count, bytes(data)))
+        gaps = []
+        offset = 0
+        while offset < count:
+            if not present[offset]:
+                gap_begin = offset
+                while offset < count and not present[offset]:
+                    offset += 1
+                gaps.append((slot, start + gap_begin, start + offset))
+            else:
+                offset += 1
+        if gaps:
+            workspace.executemany(
+                'INSERT INTO frozen_hole VALUES (?,?,?)', gaps)
+
+
+def _materialize_clock(workspace, conn, channels, retired_lower):
+    """Freeze the calibration of every declared channel from ``conn``."""
+    for channel in sorted(channels):
+        rows = conn.execute(
+            'SELECT seg, start, count, tick, period FROM clock_segment '
+            'WHERE channel=? ORDER BY seg', (channel,)).fetchall()
+        if not rows:
+            continue
+        for _seg, seg_start, seg_count, _tick, _period in rows:
+            _check_not_retired(retired_lower, channel, seg_start, seg_count)
+        workspace.executemany(
+            'INSERT INTO frozen_clock VALUES (?,?,?,?,?,?)',
+            ((channel, seg, seg_start, seg_count, tick, period)
+             for seg, seg_start, seg_count, tick, period in rows))
+
+
 class Reader:
     def __init__(self, conn, retired_lower=None):
         self.conn = conn
@@ -1095,10 +1514,142 @@ class Reader:
         return _optimal_matching(left_candidates, right_candidates, tolerance)
 
 
+class _RetainedReader(Reader):
+    """Reader over a retained session's frozen declared windows.
+
+    Only queries whose whole range lies inside one declared window are
+    accepted; everything else raises ``CaptureError``.  Bytes, real holes,
+    ticks and the retirement boundary are those fixed when the session was
+    entered.  After ``handoff`` the declared content is kept exactly as it was
+    frozen, so this object still serves its original viewpoint.
+    """
+
+    def __init__(self, workspace, windows, retired_lower, clock_channels):
+        # Deliberately not calling ``Reader.__init__``: there is no pinned
+        # library connection, so ``self.conn`` stays ``None`` and no read
+        # session is registered.
+        self.conn = None
+        self._workspace = workspace
+        self._closed = False
+        self._retired_lower = dict(retired_lower or ())
+        self._windows = tuple(windows)
+        self._clock_channels = frozenset(clock_channels)
+        self._by_channel = {}
+        for slot, (channel, start, count) in enumerate(self._windows):
+            self._by_channel.setdefault(channel, []).append((start, count, slot))
+
+    def _check_open(self):
+        if self._closed or self._workspace is None:
+            raise CaptureError('retained session is closed')
+
+    def close(self):
+        """Release the workspace; this reader cannot be used afterwards."""
+        self._closed = True
+        self._workspace = None
+
+    def _locate(self, channel, start, count):
+        """Return the declared slot containing ``[start, start+count)``."""
+        self._check_open()
+        for wstart, wcount, slot in self._by_channel.get(channel, ()):
+            if start >= wstart and start + count <= wstart + wcount:
+                return slot
+        raise CaptureError('request is outside the declared retain windows')
+
+    def _require_clock_channel(self, channel):
+        self._check_open()
+        if channel not in self._clock_channels:
+            raise CaptureError('request is outside the declared retain windows')
+
+    def _frozen_window(self, slot):
+        channel, wstart, wcount, data = self._workspace.execute(
+            'SELECT channel, start, count, data FROM frozen_window WHERE slot=?',
+            (slot,)).fetchone()
+        return channel, wstart, wcount, data
+
+    def _frozen_holes(self, slot, start, end):
+        return self._workspace.execute(
+            'SELECT hole_start, hole_end FROM frozen_hole WHERE slot=? '
+            'AND hole_end>? AND hole_start<? ORDER BY hole_start',
+            (slot, start, end)).fetchall()
+
+    def window(self, channel, start, count):
+        valid_channel(channel)
+        bounds(start, count)
+        slot = self._locate(channel, start, count)
+        _check_not_retired(self._retired_lower, channel, start, count)
+        _fchannel, wstart, _wcount, data = self._frozen_window(slot)
+        lo = start - wstart
+        holes = self._frozen_holes(slot, start, start + count)
+        runs, sub_holes = _runs_and_holes(data[lo:lo + count], start, count,
+                                          holes)
+        return Window(tuple(runs), tuple(sub_holes))
+
+    def clock_at(self, channel, index):
+        valid_channel(channel)
+        if not _plain_int(index) or index < 0 or index > LAST_INDEX:
+            raise CaptureError('invalid sample index')
+        self._require_clock_channel(channel)
+        # The position must lie inside one declared window of this channel.
+        self._locate(channel, index, 1)
+        _check_not_retired(self._retired_lower, channel, index, 1)
+        row = self._workspace.execute(
+            'SELECT start, tick, period FROM frozen_clock WHERE channel=? '
+            'AND start<=? AND start+count>?',
+            (channel, index, index)).fetchone()
+        if row is None:
+            return None
+        seg_start, tick, period = row
+        return tick + (index - seg_start) * period
+
+    def match(self, left, right, tolerance):
+        if type(left) is not tuple or type(right) is not tuple \
+                or len(left) != 3 or len(right) != 3:
+            raise CaptureError('match windows must be (channel, start, count) triples')
+        left_channel, left_start, left_count = left
+        right_channel, right_start, right_count = right
+        valid_channel(left_channel)
+        valid_channel(right_channel)
+        if left_channel == right_channel:
+            raise CaptureError('match requires two distinct channels')
+        _match_bounds(left_start, left_count)
+        _match_bounds(right_start, right_count)
+        if not _plain_int(tolerance) or tolerance < 0 or tolerance > MAX_TICK:
+            raise CaptureError('tolerance must be between 0 and 2**63-1')
+        self._locate(left_channel, left_start, left_count)
+        self._locate(right_channel, right_start, right_count)
+        _check_not_retired(self._retired_lower, left_channel, left_start, left_count)
+        _check_not_retired(self._retired_lower, right_channel, right_start, right_count)
+        left_candidates = self._match_candidates(
+            left_channel, left_start, left_count)
+        right_candidates = self._match_candidates(
+            right_channel, right_start, right_count)
+        return _optimal_matching(left_candidates, right_candidates, tolerance)
+
+    def _match_candidates(self, channel, start, count):
+        slot = self._locate(channel, start, count)
+        _channel, wstart, _wcount, data = self._frozen_window(slot)
+        lo = start - wstart
+        holes = self._frozen_holes(slot, start, start + count)
+        gap = {}
+        for gap_lo, gap_hi in holes:
+            for idx in range(gap_lo, gap_hi):
+                gap[idx] = True
+        candidates = []
+        for offset in range(count):
+            idx = start + offset
+            if idx in gap:
+                continue
+            tick = self.clock_at(channel, idx)
+            if tick is not None:
+                candidates.append((idx, tick, data[lo + offset]))
+        return tuple(candidates)
+
+
 class Editor:
-    def __init__(self, conn, retired_lower=None):
+    def __init__(self, conn, retired_lower=None, path=None):
         self.conn = conn
         self._retired_lower = dict(retired_lower or ())
+        self._path = path
 
     def record(self, channel, start, data):
         valid_channel(channel)
@@ -1274,6 +1825,55 @@ class ReviewView:
         raise CaptureError('review window does not contain the requested interval')
 
 
+class _RetainedSession:
+    """Handle yielded by ``Capture.session(retain=windows)``.
+
+    Exposes the frozen reader and the one-way ``handoff`` that drops the
+    session's claim on reclamation without changing the reader's viewpoint.
+    """
+
+    def __init__(self, store, reader, context, token, workspace_path):
+        self._store = store
+        self._reader = reader
+        self._context = context
+        self._token = token
+        self._workspace_path = workspace_path
+
+    def window(self, channel, start, count):
+        return self._reader.window(channel, start, count)
+
+    def clock_at(self, channel, index):
+        return self._reader.clock_at(channel, index)
+
+    def match(self, left, right, tolerance):
+        return self._reader.match(left, right, tolerance)
+
+    def handoff(self, *, checkpoint=None):
+        """Stop blocking ``reclaim`` while keeping the frozen viewpoint.
+
+        The retained declaration is materialized outside the library and its
+        snapshot connection was already closed, so this is a durable in-process
+        decision: no WAL space is held and the reader keeps serving the entry
+        bytes, real gaps, ticks and retirement boundary.  Repeated calls
+        return ``None``.  ``checkpoint('handoff_pending')`` pauses before the
+        claim is dropped; a callback error propagates and the session keeps
+        serving and may retry.
+        """
+        if checkpoint is not None:
+            if not callable(checkpoint):
+                raise CaptureError('checkpoint must be callable')
+            checkpoint('handoff_pending')
+        with _STATE_LOCK:
+            if not self._context.handed:
+                self._context.handed = True
+                _unregister_read_session(self._store._key, self._token)
+        return None
+
+    def close(self):
+        """Release the analysis workspace; the session cannot be used again."""
+        self._store._close_retained(self._token)
+
+
 class Capture:
     def __init__(self, path):
         self.path = Path(path).absolute()
@@ -1315,7 +1915,13 @@ class Capture:
         return store
 
     @contextmanager
-    def session(self, *, write=False):
+    def session(self, *, write=False, retain=None):
+        if retain is not None:
+            if write:
+                raise CaptureError('retain is only available on a read session')
+            with self._retained_session(retain) as retained:
+                yield retained
+            return
         conn = self._connect_with_state()
         read_token = None
         try:
@@ -1336,6 +1942,186 @@ class Capture:
             if read_token is not None:
                 _unregister_read_session(self._key, read_token)
             conn.close()
+
+    @contextmanager
+    def _retained_session(self, retain):
+        """Enter a retained read session and materialize its declared windows."""
+        windows = _validate_retain_windows(retain)
+        channel_set = frozenset(channel for channel, _s, _c in windows)
+        # Claim the single retained slot before reading, so two declarations
+        # cannot race for the same path.
+        token = _register_retained(self._key)
+        context = _retained_context(self._key)
+        workspace_path = self._workspace_path()
+        conn = None
+        workspace = None
+        handed_reader_closed = False
+        try:
+            conn = self._connect_with_state()
+            conn.execute('BEGIN')
+            retired = _load_retired(conn, self._key)
+            _check_retired_windows(windows, retired)
+            # The frozen workspace replaces any stale content from a previous
+            # session on this database path.
+            workspace = _workspace_create(workspace_path)
+            _rematerialize_windows(workspace, conn, windows, retired)
+            _materialize_clock(workspace, conn, channel_set, retired)
+            conn.commit()
+            conn.close()
+            conn = None
+            # The library snapshot is fully released: no WAL frames are pinned
+            # from here on, even though the analyst keeps the session open.
+            reader = _RetainedReader(workspace, windows, retired, channel_set)
+            context.workspace = workspace
+            context.reader = reader
+            session_handle = _RetainedSession(
+                self, reader, context, token, workspace_path)
+        except BaseException:
+            if conn is not None:
+                safe_rollback(conn)
+                conn.close()
+            if workspace is not None:
+                workspace.close()
+                try:
+                    workspace_path.unlink()
+                except OSError:
+                    pass
+            _unregister_retained(self._key, token)
+            raise
+        try:
+            yield session_handle
+        finally:
+            self._close_retained(token, workspace_path)
+
+    def _workspace_path(self):
+        return self.path.parent / f'.{self.path.name}.analysis'
+
+    def _close_retained(self, token, workspace_path=None):
+        """Close a retained session: drop its registration and workspace."""
+        with _STATE_LOCK:
+            entry = _RETAINED_SESSIONS.get(self._key)
+            if entry is None or entry[1] != id(token):
+                return
+            context = entry[0]
+            _RETAINED_SESSIONS.pop(self._key, None)
+        workspace = context.workspace
+        context.workspace = None
+        reader = context.reader
+        context.reader = None
+        if reader is not None:
+            reader.close()
+        if workspace_path is None:
+            workspace_path = self._workspace_path()
+        if workspace is not None:
+            try:
+                workspace.close()
+            except sqlite3.Error:
+                pass
+        for target in (workspace_path, Path(str(workspace_path) + '-wal'),
+                       Path(str(workspace_path) + '-shm')):
+            try:
+                target.unlink()
+            except OSError:
+                pass
+
+    def record_limited(self, channel, start, data, *, wal_limit):
+        """Durably record one packet inside a WAL byte budget.
+
+        ``wal_limit`` is an integer byte count in ``[128 KiB, 16 MiB]``.
+        Parameter, conflict and retirement validation, and the resulting
+        samples, are exactly ``record``'s.  On success the packet is committed
+        to the original library and its newly filled byte count is returned.
+        No commit may grow the library's WAL beyond ``wal_limit`` logical bytes;
+        a packet that does not fit raises ``WalSpaceError`` (a
+        ``CaptureError``), the whole packet is rolled back and every earlier
+        commit stays valid.  An already over-limit WAL refuses without growth.
+        A refused packet can be resent unchanged.  Open analysis sessions never
+        block a packet that fits in free space.
+        """
+        valid_channel(channel)
+        if type(data) is not bytes:
+            raise CaptureError('samples must be bytes')
+        bounds(start, len(data))
+        if not _plain_int(wal_limit) or not WAL_LIMIT_MIN <= wal_limit <= WAL_LIMIT_MAX:
+            raise CaptureError(
+                f'wal_limit must be an integer between {WAL_LIMIT_MIN} and '
+                f'{WAL_LIMIT_MAX} bytes')
+        conn = self._connect_with_state()
+        try:
+            # Start from a small base so the packet's own frames are the only
+            # thing growing the file.  If read sessions keep the WAL from being
+            # truncated, the checkpoint leaves whatever length is already
+            # committed; ``free`` below then accounts for that.
+            _checkpoint_wal(conn)
+            # Hold the write lock before measuring free space: another writer
+            # cannot then append frames between the measurement and this
+            # packet's commit, so the only growth considered is this packet's.
+            conn.execute('BEGIN IMMEDIATE')
+            try:
+                retired = _load_retired(conn, self._key)
+                _check_not_retired(retired, channel, start, len(data))
+                end = start + len(data)
+                _assert_packed_healthy(conn, channel, start, end)
+                existing = dict(_merged_sample_rows(conn, channel, start, end))
+                for offset, value in enumerate(data):
+                    idx = start + offset
+                    if idx in existing and existing[idx] != value:
+                        raise SampleConflict(idx)
+                base = _wal_length(self.path)
+                free = wal_limit - base
+                if free <= 0:
+                    # Already at or over the limit: refuse without any growth.
+                    raise WalSpaceError()
+                # Refuse before writing a single byte unless the upper-bound
+                # frame cost fits the remaining budget.  Frames are the unit of
+                # WAL growth; the bound counts every page whose committed
+                # image changes, so committing within the bound can never
+                # grow the file past the limit, even transiently.
+                page = _page_size(conn)
+                bound = _packet_frame_bound(
+                    conn, channel, start, data, existing)
+                if bound * (page + WAL_FRAME_OVERHEAD) > free:
+                    raise WalSpaceError()
+                # A page cache large enough to hold every page this packet
+                # dirties keeps them resident until commit, so each page is
+                # written to the WAL exactly once and never spilled early.
+                self._retain_cache_for(conn, channel, start, data, existing,
+                                       bound, page)
+                packed_new, _covered = _apply_record_packed(
+                    conn, channel, start, data)
+                inserts = [
+                    (channel, idx, data[idx - start])
+                    for idx in range(start, end)
+                    if idx not in existing and idx not in _covered
+                ]
+                if inserts:
+                    conn.executemany(
+                        'INSERT INTO sample VALUES (?,?,?)', inserts)
+                conn.commit()
+            except BaseException:
+                safe_rollback(conn)
+                raise
+            return packed_new + len(inserts)
+        finally:
+            conn.close()
+
+    def _retain_cache_for(self, conn, channel, start, data, existing, bound,
+                          page):
+        """Size the page cache so this packet's dirty pages stay resident.
+
+        SQLite writes a dirty page to the WAL when it is evicted.  If the cache
+        cannot hold every page the packet touches, a page could be evicted and
+        later re-dirtied, adding frames the precomputed bound does not allow.
+        The cache is sized from the reserved frame count scaled by the actual
+        page size (``PRAGMA cache_size`` is in KiB), with head-room for the
+        schema/freelist pages the bound also covers.
+        """
+        cache_kib = max(1024, bound * (page // 1024) * 2)
+        try:
+            conn.execute(f'PRAGMA cache_size=-{cache_kib}')
+        except sqlite3.Error:
+            pass
+
 
     def window(self, channel, start, count):
         with self.session() as view:
@@ -2168,16 +2954,26 @@ class Capture:
     def reclaim(self, *, checkpoint=None):
         """Return retired data's online disk space to the filesystem.
 
-        Requires every read session opened in this process to be closed.  The
-        checkpoint ``'reclaimed'`` fires after the space has been handed back
-        and before the call returns; a capture write session may still finish
-        while the callback is paused.  Returns ``None`` and may be rerun.
+        Requires every ordinary read session opened in this process to be
+        closed.  A retained analysis session no longer blocks this once it has
+        handed off: its frozen windows live in a file workspace, not a library
+        snapshot, so ``reclaim`` can truncate the WAL and rewrite the library
+        while the analyst keeps reading.  Un-handed retained sessions still
+        block, because their claim is deliberate until ``handoff`` is called.
+        The checkpoint ``'reclaimed'`` fires after the space has been handed
+        back and before the call returns; a capture write session may still
+        finish while the callback is paused.  Returns ``None`` and may be rerun.
         """
         key = self._key
         with _maintenance_lock(key):
             if _has_open_read_sessions(key):
                 raise CaptureError(
                     'cannot reclaim while an original read session is still open')
+            context = _retained_context(key)
+            if context is not None and not context.handed:
+                raise CaptureError(
+                    'cannot reclaim while a retained read session has not '
+                    'handed off')
             conn = self._connect_with_state()
             try:
                 # Flush committed deletions into the main file, then rewrite it
